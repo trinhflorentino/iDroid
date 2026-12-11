@@ -316,6 +316,7 @@ Sys do_mmap(const uint64_t* a) {
     mprotect(r, len, prot);
   }
   vm::mark(addr, len, true);
+  if (anon && (flags & d::MAP_JIT_)) isa_compat::note_jit(addr, len);
   ILOG(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", (unsigned long long)addr,
        (unsigned long long)len, prot, flags, fd, (unsigned long long)off);
   return Sys::ok(addr);

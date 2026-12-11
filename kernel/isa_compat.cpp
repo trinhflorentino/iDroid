@@ -24,6 +24,57 @@ namespace {
 
 bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc;
 
+// JIT code (MAP_JIT memory: anonymous, mapped shared so that JavaScriptCore's writable alias
+// sees the same pages) on arm64e has the PAC instructions this host lacks at every call and
+// return. The first trap at one also puts its plain form there, as rewrite() does to code
+// from a file, written through an alias of the page of this process's own: the mapping keeps
+// the protection JavaScriptCore gave it. A thread that trapped at the word while another
+// rewrote it finds it in the ring of recent rewrites, and runs it again.
+struct JitRange { uint64_t lo, hi; };
+JitRange g_jit[16];
+std::atomic<int> g_njit{0};
+uint64_t g_host_page = 4096;
+
+bool in_jit(uint64_t pc) {
+  for (int i = 0, n = g_njit.load(std::memory_order_acquire); i < n; ++i)
+    if (pc >= g_jit[i].lo && pc < g_jit[i].hi) return true;
+  return false;
+}
+
+struct Rewritten { std::atomic<uint64_t> pc; std::atomic<uint32_t> word; };
+Rewritten g_rewritten[256];
+std::atomic<uint32_t> g_nrewritten{0};
+
+void note_rewritten(uint64_t pc, uint32_t word) {
+  Rewritten& r = g_rewritten[g_nrewritten.fetch_add(1, std::memory_order_relaxed) % 256];
+  r.pc.store(0, std::memory_order_relaxed);
+  r.word.store(word, std::memory_order_relaxed);
+  r.pc.store(pc, std::memory_order_release);
+}
+
+bool rewritten(uint64_t pc, uint32_t word) {
+  for (Rewritten& r : g_rewritten)
+    if (r.pc.load(std::memory_order_acquire) == pc && r.word.load(std::memory_order_relaxed) == word)
+      return true;
+  return false;
+}
+
+// Puts word at addr in shared memory in place of was, through an alias of its page; not where
+// the word is no longer was (JavaScriptCore wrote other code there meanwhile). False where the
+// memory is not shared (mremap gives a private mapping no second view) or cannot be written.
+bool write_shared_word(uint64_t addr, uint32_t was, uint32_t word) {
+  const uint64_t page = addr & ~(g_host_page - 1);
+  void* alias = mremap(reinterpret_cast<void*>(page), 0, g_host_page, MREMAP_MAYMOVE);
+  if (alias == MAP_FAILED) return false;
+  bool ok = mprotect(alias, g_host_page, PROT_READ | PROT_WRITE) == 0;
+  if (ok)
+    ok = __atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(static_cast<char*>(alias) + (addr - page)),
+                                     &was, word, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  munmap(alias, g_host_page);
+  if (ok) __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + 4));
+  return ok;
+}
+
 fpsimd_context* fp_context(mcontext_t& m) {
   auto* p = m.__reserved;
   auto* end = p + sizeof m.__reserved;
@@ -269,6 +320,7 @@ const uint32_t* jscvt_routine(size_t* n) {
 void forget_stubs() {
   g_nstub_areas.store(0, std::memory_order_release);
   g_stubs_given_up = false;
+  g_njit.store(0, std::memory_order_release);
 }
 
 namespace {
@@ -335,6 +387,7 @@ void rewrite_jscvt(uint64_t pc, uint32_t insn) {
 }  // namespace
 
 void init() {
+  if (const unsigned long page = getauxval(AT_PAGESZ)) g_host_page = page;
   const unsigned long hwcap = getauxval(AT_HWCAP);
   g_jscvt = !(hwcap & HWCAP_JSCVT);
   g_address_pac = !(hwcap & HWCAP_PACA);
@@ -440,10 +493,42 @@ uint64_t rewrite(uint64_t addr, uint64_t len) {
   return 0;
 }
 
+static uint32_t plain_form(uint32_t insn);
+
+namespace {
+
+bool emulate_insn(ucontext_t* uc, uint32_t insn);
+
+}  // namespace
+
+void note_jit(uint64_t addr, uint64_t len) {
+  if (!g_address_pac && !g_generic_pac && !g_rcpc) return;
+  const int n = g_njit.load(std::memory_order_relaxed);
+  for (int i = 0; i < n; ++i)
+    if (addr < g_jit[i].hi && addr + len > g_jit[i].lo) {  // a range again: the larger
+      if (addr < g_jit[i].lo) g_jit[i].lo = addr;
+      if (addr + len > g_jit[i].hi) g_jit[i].hi = addr + len;
+      return;
+    }
+  if (n == 16) return;
+  g_jit[n] = {addr, addr + len};
+  g_njit.store(n + 1, std::memory_order_release);
+}
+
 bool emulate(ucontext_t* uc) {
-  auto& m = uc->uc_mcontext;
+  const uint64_t pc = uc->uc_mcontext.pc;
   uint32_t insn;
-  memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
+  memcpy(&insn, reinterpret_cast<void*>(pc), sizeof insn);
+  if (!emulate_insn(uc, insn)) return rewritten(pc, insn);  // another thread's rewrite: run it
+  if (in_jit(pc))
+    if (const uint32_t p = plain_form(insn); p && write_shared_word(pc, insn, p)) note_rewritten(pc, p);
+  return true;
+}
+
+namespace {
+
+bool emulate_insn(ucontext_t* uc, uint32_t insn) {
+  auto& m = uc->uc_mcontext;
   // Before the feature flags: a host that has all of JSCVT, PAuth and RCpc still traps these.
   const uint32_t op = insn & 0xffffffe0u;
   if (op == 0xd53be000u ||  // mrs xN, CNTFRQ_EL0
@@ -474,5 +559,7 @@ bool emulate(ucontext_t* uc) {
     return ldapr(m, insn);
   return g_address_pac && address_pac(m, insn);
 }
+
+}  // namespace
 
 }  // namespace idroid::isa_compat

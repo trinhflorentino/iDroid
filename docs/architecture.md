@@ -27,9 +27,10 @@ app and links are structured, and where everything lives in the repository.
   beside the cache and puts `brk #0x7d2` at the test's entry, and `ikernel` puts the words
   back in the one process that reaches it (`cc_fips_test`, at boot). Remaining unsupported
   instructions trap and are handled in software by `ikernel` (`isa_compat.cpp`,
-  experimental); an `FJCVTZS` in the cache (JavaScriptCore's and WebCore's ToInt32) traps
+  experimental). An `FJCVTZS` in the cache (JavaScriptCore's and WebCore's ToInt32) traps
   once, and becomes a branch to a stub in the shared region's gaps that does its work in
-  plain instructions.
+  plain instructions. A PAC instruction in JIT code (`MAP_JIT` memory) traps once too, and
+  gets its plain form in place, written through an alias of the page.
 - **Hardware is described, not emulated.** The IOKit registry is generated from the phone's
   own device tree (`fwprep registry`). Without GPU acceleration, the display is a
   framebuffer service that Core Animation's software renderer draws into; touch, buttons,
