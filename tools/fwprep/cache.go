@@ -1084,6 +1084,13 @@ func refreshCacheRewrites(root string, o Options) error {
 			}
 		}
 	}
+	return stampCacheRewrites(root)
+}
+
+// stampCacheRewrites marks root's cache as having this version's rewrites (install, which
+// prepares it with them, and refreshCacheRewrites once done).
+func stampCacheRewrites(root string) error {
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-rewrites.version")
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
 		return err
 	}

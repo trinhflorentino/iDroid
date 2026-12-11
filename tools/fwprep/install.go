@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 
 	"github.com/blacktop/go-plist"
+	"runtime"
+	"time"
 )
 
 // The IPSW and the members of it the app downloads, with their sizes unpacked: as in
@@ -149,6 +151,17 @@ func install(args []string) error {
 	if err := prepareCache(cacheDir, HostOptions(),
 		func(done, total int) { fmt.Printf("progress %d %d\n", done, total) }); err != nil {
 		return fmt.Errorf("shared cache: %w", err)
+	}
+	// On the phone that runs it, prepared with its rewrites: the first boot's job need not do
+	// them again, and the binaries' are done here, where nothing waits on them. A root made on
+	// a computer gets the phone's at its first boot.
+	if runtime.GOOS == "android" {
+		if err := stampCacheRewrites(*root); err != nil {
+			return err
+		}
+		if err := refreshBinaryRewrites(*root, HostOptions(), time.Now().Add(24*time.Hour)); err != nil {
+			return fmt.Errorf("binaries: %w", err)
+		}
 	}
 
 	step("registry")
