@@ -343,9 +343,33 @@ func plainPauth(w uint32) uint32 {
 	return 0
 }
 
-// Images whose code checks itself: corecrypto's FIPS self-test at start-up hashes its own
-// __TEXT and fails on any change to it (launchd then stops the boot).
+// Images whose code checks itself, left as they are by rewriteCode: corecrypto's FIPS
+// self-test hashes its own __text and fails on any change to it (launchd runs it at boot,
+// /usr/libexec/cc_fips_test, and stops the boot when it fails). Where the cache is known
+// (keptCode), it is rewritten all the same and its words kept for the self-test.
 var codeKeep = map[string]bool{"/usr/lib/system/libcorecrypto.dylib": true}
+
+// A code-keeping image whose code is rewritten nonetheless: its words as the firmware has
+// them are kept beside the cache (keptCodeFile), and its self-test's first instruction
+// becomes a BRK (keptCodeBrk). A process that starts the self-test (only cc_fips_test calls
+// fipspost_post) traps there, and ikernel puts every kept word back in that process before it
+// goes on: the test hashes the firmware's code, every other process runs the rewritten one.
+type keptImage struct {
+	image     string
+	entry     uint64 // the self-test's first instruction (fipspost_post)
+	entryWord uint32 // as the firmware has it
+}
+
+var keptCode = []keptImage{
+	{"/usr/lib/system/libcorecrypto.dylib", 0x1D38C97AC, 0xD503237F}, // 24B156: pacibsp
+}
+
+const (
+	keptCodeBrk = 0xD420FA40 // brk #0x7d2 (kernel/loader.cpp)
+	// Beside the cache: "uuid <the main file's>", then "<address> <word>" a line, hexadecimal,
+	// by address. Made on the device from its firmware; never in this repository.
+	keptCodeFile = "idroid-kept-code"
+)
 
 // rewriteStubs rewrites the stubs of an executable mapping that holds no image. A call
 // from one image to another goes through a stub, which loads the target from the caller's
@@ -363,11 +387,12 @@ func rewriteStubs(b []byte, m mapping) int {
 	return n
 }
 
-// rewriteCode rewrites the instruction sections of the images whose Mach-O header lies in
-// the executable mapping m (an image's __TEXT, header first, is in one mapping), and for
-// a host without PAuth the stubs of a mapping without any.
-func rewriteCode(b []byte, m mapping, o Options) int {
-	n, images := 0, 0
+// imageCode calls fn with each instruction section of the images whose Mach-O header lies in
+// the executable mapping m (an image's __TEXT, header first, is in one mapping): the image's
+// install name and the section's file offset, address and size. It returns how many images
+// it found.
+func imageCode(b []byte, m mapping, fn func(image string, off, addr, size uint64)) int {
+	images := 0
 	end := m.foff + m.size
 	for h := m.foff; h+32 <= end; h += 0x1000 {
 		if le.Uint32(b[h:]) != machMagic64 || le.Uint32(b[h+4:]) != cpuTypeArm64 {
@@ -388,9 +413,7 @@ func rewriteCode(b []byte, m mapping, o Options) int {
 			cmds = append(cmds, [3]uint64{lc, uint64(cmd), size})
 			lc += size
 		}
-		if codeKeep[installName(b, cmds)] {
-			continue
-		}
+		image := installName(b, cmds)
 		for _, c := range cmds {
 			lc, size := c[0], c[2]
 			if c[1] != lcSegment64 || size < 72 {
@@ -402,31 +425,158 @@ func rewriteCode(b []byte, m mapping, o Options) int {
 				if flags&(sectInstrPure|sectInstrSome) == 0 || addr < m.addr || addr+ssize > m.addr+m.size {
 					continue
 				}
-				from := m.foff + addr - m.addr
-				for off := from; off+4 <= from+ssize; off += 4 {
-					w := le.Uint32(b[off:])
-					p := plainPauth(w)
-					if p == 0 && o.NoPauth && w&xpacdMask == xpaci {
-						p = insnNop
-					}
-					if p == 0 && o.Ldar {
-						p = plainLdapr(w)
-					}
-					if p == 0 && o.Pacga {
-						p = plainPacga(w)
-					}
-					if p != 0 {
-						le.PutUint32(b[off:], p)
-						n++
-					}
-				}
+				fn(image, m.foff+addr-m.addr, addr, ssize)
 			}
 		}
 	}
+	return images
+}
+
+// plainForm is w's rewritten form for a host as o describes, or 0 where it stays.
+func plainForm(w uint32, o Options) uint32 {
+	p := plainPauth(w)
+	if p == 0 && o.NoPauth && w&xpacdMask == xpaci {
+		p = insnNop
+	}
+	if p == 0 && o.Ldar {
+		p = plainLdapr(w)
+	}
+	if p == 0 && o.Pacga {
+		p = plainPacga(w)
+	}
+	return p
+}
+
+// rewriteCode rewrites the instruction sections of the images whose Mach-O header lies in
+// the executable mapping m but those of codeKeep, and for a host without PAuth the stubs of
+// a mapping without any.
+func rewriteCode(b []byte, m mapping, o Options) int {
+	n := 0
+	images := imageCode(b, m, func(image string, from, _, size uint64) {
+		if codeKeep[image] {
+			return
+		}
+		for off := from; off+4 <= from+size; off += 4 {
+			if p := plainForm(le.Uint32(b[off:]), o); p != 0 {
+				le.PutUint32(b[off:], p)
+				n++
+			}
+		}
+	})
 	if images == 0 && o.NoPauth {
 		n += rewriteStubs(b, m)
 	}
 	return n
+}
+
+// rewriteKeptCode rewrites the code of keptCode's images in b, one file of the cache in dir
+// whose mappings are maps, after it has kept their words in dir's keptCodeFile: the file is
+// written whole and read back before any word changes, so that a run stopped half way leaves
+// every word it changed kept (a word kept before stays: it is the firmware's). An image whose
+// self-test does not begin as keptCode says is another firmware's, and is left. It returns
+// how many words it changed.
+func rewriteKeptCode(b []byte, maps []mapping, o Options, dir string) (int, error) {
+	type change struct {
+		off  uint64
+		word uint32
+	}
+	n := 0
+	for _, k := range keptCode {
+		var todo []change
+		kept := map[uint64]uint32{}
+		entryOff, found := uint64(0), false
+		for _, m := range maps {
+			if m.initp&4 == 0 {
+				continue
+			}
+			imageCode(b, m, func(image string, from, addr, size uint64) {
+				if image != k.image {
+					return
+				}
+				if k.entry >= addr && k.entry+4 <= addr+size {
+					entryOff, found = from+k.entry-addr, true
+				}
+				for i := uint64(0); i+4 <= size; i += 4 {
+					w := le.Uint32(b[from+i:])
+					if p := plainForm(w, o); p != 0 {
+						kept[addr+i] = w
+						todo = append(todo, change{from + i, p})
+					}
+				}
+			})
+		}
+		if !found {
+			continue
+		}
+		switch le.Uint32(b[entryOff:]) {
+		case k.entryWord:
+			kept[k.entry] = k.entryWord
+			todo = append(todo, change{entryOff, keptCodeBrk})
+		case keptCodeBrk:
+		default:
+			continue // another firmware's
+		}
+		if len(todo) == 0 {
+			continue
+		}
+		if err := keepWords(dir, kept); err != nil {
+			return n, err
+		}
+		for _, c := range todo {
+			le.PutUint32(b[c.off:], c.word)
+			n++
+		}
+	}
+	return n, nil
+}
+
+// keepWords adds words to dir's keptCodeFile, which it writes again whole and reads back. A
+// word the file has already stays.
+func keepWords(dir string, words map[uint64]uint32) error {
+	head := make([]byte, 0x68)
+	f, err := os.Open(filepath.Join(dir, "dyld_shared_cache_arm64e"))
+	if err != nil {
+		return err
+	}
+	_, err = f.ReadAt(head, 0)
+	f.Close()
+	if err != nil {
+		return err
+	}
+	uuid := fmt.Sprintf("uuid %x\n", head[0x58:0x68])
+	all := map[uint64]uint32{}
+	path := filepath.Join(dir, keptCodeFile)
+	if old, err := os.ReadFile(path); err == nil && strings.HasPrefix(string(old), uuid) {
+		for _, line := range strings.Split(string(old[len(uuid):]), "\n") {
+			var a uint64
+			var w uint32
+			if _, err := fmt.Sscanf(line, "%x %x", &a, &w); err == nil {
+				all[a] = w
+			}
+		}
+	}
+	for a, w := range words {
+		if _, ok := all[a]; !ok {
+			all[a] = w
+		}
+	}
+	addrs := make([]uint64, 0, len(all))
+	for a := range all {
+		addrs = append(addrs, a)
+	}
+	slices.Sort(addrs)
+	var text strings.Builder
+	text.WriteString(uuid)
+	for _, a := range addrs {
+		fmt.Fprintf(&text, "%x %08x\n", a, all[a])
+	}
+	if err := writeFileAtomic(path, []byte(text.String())); err != nil {
+		return err
+	}
+	if back, err := os.ReadFile(path); err != nil || string(back) != text.String() {
+		return fmt.Errorf("%s: not as written", path)
+	}
+	return nil
 }
 
 // installName is the image's LC_ID_DYLIB name, or "".
@@ -667,6 +817,9 @@ type Options struct {
 	// libobjc's string hash on CRC32C (objcStringHash): for a host without generic PAuth
 	// that has CRC32
 	ObjcHash bool
+	// corecrypto rewritten too, its words kept for its self-test (keptCode): for a host
+	// without PAuth, whose ikernel puts them back for the test
+	KeptCode bool
 }
 
 // HostOptions are the options for the machine fwprep runs on (the phone, when the app
@@ -681,6 +834,7 @@ func HostOptions() Options {
 		NoPauth:  arm64 && !hostHWCap(hwcapPACA),
 		Pacga:    arm64 && !hostHWCap(hwcapPACG),
 		ObjcHash: arm64 && !hostHWCap(hwcapPACG) && hostHWCap(hwcapCRC32),
+		KeptCode: arm64 && !hostHWCap(hwcapPACA),
 	}
 }
 
@@ -791,6 +945,11 @@ func prepareCacheFile(path string, o Options) error {
 		if o.ObjcHash {
 			applyWordFixes(b, plain, objcStringHash)
 		}
+		if o.KeptCode {
+			if _, err := rewriteKeptCode(b, plain, o, filepath.Dir(path)); err != nil {
+				return err
+			}
+		}
 		_, err = applyCodePatches(b)
 		return err
 	})
@@ -872,7 +1031,7 @@ func refreshWatchCachePatches(root string) error {
 // once for each version, stamped once done. A run stopped half way leaves instructions of
 // both forms, which do the same; the next one finishes. Nothing to do where the host has
 // what they are for.
-const cacheRewriteVersion = "2\n" // 1: PACGA, and LDAPR on a phone; 2: libobjc's string hash
+const cacheRewriteVersion = "3\n" // 1: PACGA, and LDAPR on a phone; 2: libobjc's string hash; 3: corecrypto
 
 func refreshCacheRewrites(root string, o Options) error {
 	// Where install put it: in the OS cryptex when the firmware has one, else on System.
@@ -887,7 +1046,7 @@ func refreshCacheRewrites(root string, o Options) error {
 	if b, err := os.ReadFile(stamp); err == nil && string(b) == cacheRewriteVersion {
 		return nil
 	}
-	if o.Ldar || o.Pacga {
+	if o.Ldar || o.Pacga || o.KeptCode {
 		all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 		if err != nil {
 			return err
@@ -911,6 +1070,11 @@ func refreshCacheRewrites(root string, o Options) error {
 				}
 				if o.ObjcHash {
 					applyWordFixes(b, maps, objcStringHash)
+				}
+				if o.KeptCode {
+					if _, err := rewriteKeptCode(b, maps, o, dir); err != nil {
+						return err
+					}
 				}
 				return nil
 			}); err != nil {
@@ -964,6 +1128,7 @@ func cacheCmd(args []string) error {
 	o := HostOptions()
 	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
 	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
+	fl.BoolVar(&o.KeptCode, "keptcode", o.KeptCode, "rewrite corecrypto too, keeping its words for its self-test, for a device without PAuth (the default on such a device)")
 	fl.BoolVar(&o.ObjcHash, "objchash", o.ObjcHash, "libobjc's string hash on CRC32C, for a device without generic PAuth that has CRC32 (the default on such a device)")
 	fl.BoolVar(&o.Pacga, "pacga", o.Pacga, "rewrite PACGA to EOR, for a device without generic PAuth (the default on such a device)")
 	fl.Parse(args)

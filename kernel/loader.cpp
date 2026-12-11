@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <alloca.h>
 #include <cstdio>
 #include <cstring>
@@ -50,6 +51,7 @@ struct WrMap {
 };
 
 char g_cache_dir[256];
+char g_cache_host_dir[path::kMax];  // the same, on the host: for the kept code's file
 
 // The cache's main file as the guest names it: in g_cache_dir, wherever that is.
 const char* cache_guest_path() {
@@ -583,6 +585,7 @@ void map_shared_cache(const char* guest_dir) {
   snprintf(g_cache_dir, sizeof g_cache_dir, "%s", guest_dir);
   char host[path::kMax];
   if (path::resolve(guest_dir, true, host) != 0) fatal("cache dir %s", guest_dir);
+  snprintf(g_cache_host_dir, sizeof g_cache_host_dir, "%s", host);
   DIR* d = opendir(host);
   if (!d) fatal("cache dir %s: %s", host, strerror(errno));
   char main_path[path::kMax];
@@ -867,6 +870,103 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   sp &= ~15ull;
   memcpy(reinterpret_cast<void*>(sp), ptrs, np * 8);
   return sp;
+}
+
+// Where the host has no pointer authentication, fwprep gives corecrypto's code the plain forms
+// of its PAC instructions too, as everyone else's (rewriteKeptCode in tools/fwprep/cache.go),
+// all but where the library checks itself: its FIPS self-test (fipspost_post, run at boot by
+// cc_fips_test alone) hashes its own code against the HMAC the firmware was built with, and
+// must hash the firmware's words. fwprep kept them in a file beside the cache ("uuid HEX",
+// then "ADDRESS WORD" a line, the same as restoreFile's) and put brk #0x7d2 at the self-test's
+// first instruction: the first process to reach it gets the firmware's words back, in its own
+// copy of the pages, and runs the test on them (their PAC instructions are emulated, slowly,
+// in this one program). Nothing of the firmware is in ikernel for it.
+bool restore_kept_code(uint64_t pc) {
+  constexpr uint32_t kKeptCodeBrk = 0xD420FA40;  // brk #0x7d2
+  if (!g_cache.base || pc < g_cache.base || pc - g_cache.base >= g_cache.size || (pc & 3)) return false;
+  static std::atomic<int> busy{0};
+  static uint64_t restored_at = 0;  // the entry this process put the words back at
+  while (busy.exchange(1, std::memory_order_acquire)) sched_yield();
+  struct Unlock { ~Unlock() { busy.store(0, std::memory_order_release); } } unlock;
+  if (*reinterpret_cast<const uint32_t*>(pc) != kKeptCodeBrk) return pc == restored_at;  // another thread's
+  char p[path::kMax];
+  snprintf(p, sizeof p, "%s/idroid-kept-code", g_cache_host_dir);
+  static char text[1 << 19];
+  int fd = open(p, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    logf("ikernel: no %s: corecrypto's self-test cannot run on the firmware's code", p);
+    return false;
+  }
+  size_t n = 0;
+  for (ssize_t r; n < sizeof text - 1 && (r = read(fd, text + n, sizeof text - 1 - n)) != 0;) {
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    n += static_cast<size_t>(r);
+  }
+  close(fd);
+  text[n] = 0;
+  static const char kHex[] = "0123456789abcdef";
+  char uuid[40] = "uuid ";
+  for (int i = 0; i < 16; i++) {
+    uuid[5 + 2 * i] = kHex[g_cache.uuid[i] >> 4];
+    uuid[6 + 2 * i] = kHex[g_cache.uuid[i] & 15];
+  }
+  uuid[37] = '\n';
+  uuid[38] = 0;
+  if (n == sizeof text - 1 || strncmp(text, uuid, 38) != 0) {
+    logf("ikernel: %s is not this cache's: corecrypto's self-test cannot run on the firmware's code", p);
+    return false;
+  }
+  // Checked whole before a word changes; the lines are in address order (fwprep sorts them).
+  bool entry = false;
+  int count = 0;
+  uint64_t last = 0;
+  for (const char* line = text + 38; *line;) {
+    char* end;
+    uint64_t addr = strtoull(line, &end, 16);
+    if (end == line || *end != ' ') break;
+    const char* word = end + 1;
+    uint64_t w = strtoull(word, &end, 16);
+    if (end == word || (*end != '\n' && *end != 0) || w > 0xFFFFFFFFull || (addr & 3) ||
+        addr < g_cache.base || addr - g_cache.base >= g_cache.size || !vm::range_in_guest(addr, 4) ||
+        (count && addr <= last)) {
+      logf("ikernel: %s: line %d is not one of the cache's code words: nothing put back", p, count + 1);
+      return false;
+    }
+    entry |= addr == pc;
+    last = addr;
+    count++;
+    line = *end ? end + 1 : end;
+  }
+  if (!entry) {
+    logf("ikernel: %s does not keep %#llx: nothing put back", p, (unsigned long long)pc);
+    return false;
+  }
+  // A page at a time.
+  static uint8_t page_buf[vm::kPage];
+  uint64_t page = 0;
+  auto flush = [&] {
+    if (page && !vm::write_code(page, page_buf, vm::kPage))
+      fatal("cache code at %#llx: %s", (unsigned long long)page, strerror(errno));
+  };
+  for (const char* line = text + 38; *line;) {
+    char* end;
+    uint64_t addr = strtoull(line, &end, 16);
+    uint32_t w = static_cast<uint32_t>(strtoull(end + 1, &end, 16));
+    line = *end ? end + 1 : end;
+    if (vm::round_down(addr) != page) {
+      flush();
+      page = vm::round_down(addr);
+      memcpy(page_buf, reinterpret_cast<const void*>(page), vm::kPage);
+    }
+    memcpy(page_buf + (addr - page), &w, 4);
+  }
+  flush();
+  restored_at = pc;
+  logf("ikernel: %d words of corecrypto put back for its self-test", count);
+  return true;
 }
 
 }  // namespace idroid::loader

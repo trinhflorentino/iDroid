@@ -43,6 +43,9 @@ struct Image {
 int map_dylinker(const char* guest_path, Image* out);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
+// At brk #0x7d2 in the cache (corecrypto's self-test, where fwprep kept the firmware's words
+// for it): puts them back in this process. True if pc goes on (run the restored code again).
+bool restore_kept_code(uint64_t pc);
 // Maps a thin arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out);
 

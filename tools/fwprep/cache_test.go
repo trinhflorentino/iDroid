@@ -465,3 +465,64 @@ func TestApplyWordFixesObjcHash(t *testing.T) {
 		t.Errorf("changed %d words outside the file", n)
 	}
 }
+
+// corecrypto with its self-test's entry at __text+8: rewritten once its words are kept.
+func TestRewriteKeptCode(t *testing.T) {
+	const name = "/usr/lib/system/libcorecrypto.dylib"
+	saved := keptCode
+	defer func() { keptCode = saved }()
+	keptCode = []keptImage{{name, 0x180001008, 0xD503237F}}
+	image := func() ([]byte, mapping) {
+		b, m := pauthImage(name)
+		// __text grows to three words; the third is the self-test's pacibsp.
+		binary.LittleEndian.PutUint64(b[m.foff+32+72+40:], 12)
+		binary.LittleEndian.PutUint32(b[m.foff+0x1008:], 0xD503237F)
+		return b, m
+	}
+	dir := t.TempDir()
+	head := make([]byte, 0x68)
+	copy(head[0x58:], []byte{0xAB, 0xCD, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13})
+	if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), head, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const wantFile = "uuid abcdef0102030405060708090a0b0c0d\n180001000 d65f0fff\n180001004 dac101a9\n180001008 d503237f\n"
+	o := Options{NoPauth: true, KeptCode: true}
+	b, m := image()
+	if n := rewriteCode(b, m, o); n != 0 {
+		t.Errorf("rewriteCode changed %d words of corecrypto", n)
+	}
+	n, err := rewriteKeptCode(b, []mapping{m}, o, dir)
+	if err != nil || n != 3 {
+		t.Fatalf("changed %d, %v", n, err)
+	}
+	want := []uint32{insnRet, insnNop, keptCodeBrk, 0xDAC101A9}
+	if got := words(b, m.foff+0x1000, m.foff+0x1004, m.foff+0x1008, m.foff+0x2000); !slices.Equal(got, want) {
+		t.Errorf("code %#08x, want %#08x", got, want)
+	}
+	file, _ := os.ReadFile(filepath.Join(dir, keptCodeFile))
+	if string(file) != wantFile {
+		t.Errorf("kept:\n%s\nwant:\n%s", file, wantFile)
+	}
+	// Again: nothing changes, the firmware's words stay kept.
+	if n, err := rewriteKeptCode(b, []mapping{m}, o, dir); n != 0 || err != nil {
+		t.Errorf("again: changed %d, %v", n, err)
+	}
+	if file, _ := os.ReadFile(filepath.Join(dir, keptCodeFile)); string(file) != wantFile {
+		t.Errorf("again, kept:\n%s", file)
+	}
+	// A run stopped after the file and one word: the next finishes, the file as it was.
+	b, m = image()
+	binary.LittleEndian.PutUint32(b[m.foff+0x1000:], insnRet)
+	if n, err := rewriteKeptCode(b, []mapping{m}, o, dir); n != 2 || err != nil {
+		t.Errorf("finishing: changed %d, %v", n, err)
+	}
+	if file, _ := os.ReadFile(filepath.Join(dir, keptCodeFile)); string(file) != wantFile {
+		t.Errorf("finishing, kept:\n%s", file)
+	}
+	// Another firmware's corecrypto (its entry is something else): left.
+	b, m = image()
+	binary.LittleEndian.PutUint32(b[m.foff+0x1008:], insnNop)
+	if n, err := rewriteKeptCode(b, []mapping{m}, o, t.TempDir()); n != 0 || err != nil {
+		t.Errorf("another firmware: changed %d, %v", n, err)
+	}
+}

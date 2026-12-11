@@ -21,9 +21,13 @@ app and links are structured, and where everything lives in the repository.
   processor lacks Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
   are rewritten to plain forms (`LDAPR` to `LDAR` when RCpc is absent, `PACGA` to `EOR`
   when generic PAuth is), in the cache by `fwprep` and in the programs, `dyld` and an app's
-  own dylibs by `ikernel` as it maps them; remaining unsupported instructions (`FJCVTZS`,
-  corecrypto's, JIT code) trap and are handled in software by `ikernel` (`isa_compat.cpp`,
-  experimental).
+  own dylibs by `ikernel` as it maps them. libobjc's string hash, built on `PACGA`, gets
+  `CRC32C` there instead, where the CPU has CRC32. corecrypto is rewritten too, but its FIPS
+  self-test hashes its own code: `fwprep` keeps the firmware's words in `idroid-kept-code`
+  beside the cache and puts `brk #0x7d2` at the test's entry, and `ikernel` puts the words
+  back in the one process that reaches it (`cc_fips_test`, at boot). Remaining unsupported
+  instructions (`FJCVTZS`, JIT code) trap and are handled in software by `ikernel`
+  (`isa_compat.cpp`, experimental).
 - **Hardware is described, not emulated.** The IOKit registry is generated from the phone's
   own device tree (`fwprep registry`). Without GPU acceleration, the display is a
   framebuffer service that Core Animation's software renderer draws into; touch, buttons,
