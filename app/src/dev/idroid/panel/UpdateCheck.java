@@ -70,6 +70,9 @@ final class UpdateCheck {
         }
         launched = true;
         final Context app = a.getApplicationContext();
+        // A build without a tag (a fork's CI, signed with its own key) is older than every
+        // release, and the release's APK does not install over it: the settings' check still asks.
+        if (currentVersion(app).startsWith("0.0-")) return;
         check(app, (newer, error) -> {
             if (newer == null) return;
             SharedPreferences p = prefs(app);
