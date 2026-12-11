@@ -607,5 +607,8 @@ func jobCmd(args []string) error {
 	if err := refreshCacheRewrites(*root, HostOptions()); err != nil {
 		return err
 	}
+	if err := refreshBinaryRewrites(*root, HostOptions()); err != nil {
+		return err
+	}
 	return ensureOwnJobs(*root)
 }

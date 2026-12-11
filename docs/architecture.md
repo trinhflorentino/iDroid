@@ -21,7 +21,9 @@ app and links are structured, and where everything lives in the repository.
   processor lacks Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
   are rewritten to plain forms (`LDAPR` to `LDAR` when RCpc is absent, `PACGA` to `EOR`
   when generic PAuth is), in the cache by `fwprep` and in the programs, `dyld` and an app's
-  own dylibs by `ikernel` as it maps them. libobjc's string hash, built on `PACGA`, gets
+  own dylibs by `ikernel` as it maps them. The firmware's own binaries outside the cache
+  (not the apps' bundles) `fwprep job` rewrites in their files once, so that their code
+  stays pages of the file that processes share. libobjc's string hash, built on `PACGA`, gets
   `CRC32C` there instead, where the CPU has CRC32. corecrypto is rewritten too, but its FIPS
   self-test hashes its own code: `fwprep` keeps the firmware's words in `idroid-kept-code`
   beside the cache and puts `brk #0x7d2` at the test's entry, and `ikernel` puts the words
