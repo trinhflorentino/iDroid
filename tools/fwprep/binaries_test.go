@@ -116,7 +116,7 @@ func TestRefreshBinaryRewrites(t *testing.T) {
 		mk("usr/share/data", 0o644),
 	}
 	o := Options{NoPauth: true}
-	if err := refreshBinaryRewrites(root, o); err != nil {
+	if err := refreshBinaryRewrites(root, o, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(daemon)
@@ -133,14 +133,56 @@ func TestRefreshBinaryRewrites(t *testing.T) {
 	}
 	// Stamped: not again, even for a file that would change.
 	again := mk("usr/libexec/later", 0o755)
-	if err := refreshBinaryRewrites(root, o); err != nil {
+	if err := refreshBinaryRewrites(root, o, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(again); !bytes.Equal(b, thinBinary(false)) {
 		t.Errorf("rewritten after the stamp")
 	}
 	// A host with all of it: nothing.
-	if err := refreshBinaryRewrites(t.TempDir(), Options{}); err != nil {
+	if err := refreshBinaryRewrites(t.TempDir(), Options{}, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Stopped at its deadline, it goes on the next time from the files it had done.
+func TestRefreshBinaryRewritesResumes(t *testing.T) {
+	root := t.TempDir()
+	var paths []string
+	for _, rel := range []string{"usr/libexec/a", "usr/libexec/b"} {
+		p := filepath.Join(root, rel)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, thinBinary(false), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, p)
+	}
+	o := Options{NoPauth: true}
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/binary-rewrites.version")
+	progress := filepath.Join(root, "System/Library/Caches/idroid/binary-rewrites.progress")
+	if err := refreshBinaryRewrites(root, o, time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(progress); string(b) != binaryRewriteVersion+"0\n" {
+		t.Errorf("progress %q", b)
+	}
+	if _, err := os.Stat(stamp); err == nil {
+		t.Errorf("stamped, stopped")
+	}
+	// As if it had done a: b alone now.
+	os.WriteFile(progress, []byte(binaryRewriteVersion+"1\n"), 0o644)
+	if err := refreshBinaryRewrites(root, o, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := os.ReadFile(paths[0])
+	b, _ := os.ReadFile(paths[1])
+	if !bytes.Equal(a, thinBinary(false)) || bytes.Equal(b, thinBinary(false)) {
+		t.Errorf("a rewritten %v, b rewritten %v", !bytes.Equal(a, thinBinary(false)), !bytes.Equal(b, thinBinary(false)))
+	}
+	if _, err := os.Stat(progress); err == nil {
+		t.Errorf("progress left")
+	}
+	if s, _ := os.ReadFile(stamp); string(s) != binaryRewriteVersion {
+		t.Errorf("stamp %q", s)
 	}
 }

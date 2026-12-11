@@ -4,12 +4,15 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // The programs, daemons and dylibs of the firmware outside the shared cache get, on a host
@@ -173,18 +176,31 @@ func rewriteBinaryFile(path string, info fs.FileInfo, o Options) (int, error) {
 }
 
 // refreshBinaryRewrites rewrites the firmware's binaries outside the cache (not the Data
-// volume's, nor the apps' bundles), once for each version, stamped once done. A run stopped
-// half way leaves words of both forms, which do the same; the next one finishes. A file that
-// cannot be rewritten stays as it is (ikernel rewrites it as it maps it).
-func refreshBinaryRewrites(root string, o Options) error {
+// volume's, nor the apps' bundles), once for each version, stamped once done. It stops at
+// deadline (the app waits for the job before a boot, and not for long) and goes on from there
+// the next time: it counts the files it has done, in the walk's order, which is the firmware's
+// and the same each time. A run stopped half way leaves words of both forms, which do the
+// same. A file that cannot be rewritten stays as it is (ikernel rewrites it as it maps it).
+func refreshBinaryRewrites(root string, o Options, deadline time.Time) error {
 	if !o.NoPauth && !o.Pacga && !o.Ldar {
 		return nil // nothing traps on this host
 	}
-	stamp := filepath.Join(root, "System/Library/Caches/idroid/binary-rewrites.version")
+	dir := filepath.Join(root, "System/Library/Caches/idroid")
+	stamp, progress := filepath.Join(dir, "binary-rewrites.version"), filepath.Join(dir, "binary-rewrites.progress")
 	if b, err := os.ReadFile(stamp); err == nil && string(b) == binaryRewriteVersion {
 		return nil
 	}
-	files, words, failed := 0, 0, 0
+	done := 0
+	if b, err := os.ReadFile(progress); err == nil {
+		if v, n, ok := strings.Cut(string(b), "\n"); ok && v+"\n" == binaryRewriteVersion {
+			done, _ = strconv.Atoi(strings.TrimSpace(n))
+		}
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	errStop := errors.New("stopped")
+	seen, files, words, failed := 0, 0, 0, 0
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil // unreadable: left
@@ -206,24 +222,29 @@ func refreshBinaryRewrites(root string, o Options) error {
 		if err != nil || info.Mode().Perm()&0o111 == 0 || info.Size() < 0x1000 {
 			return nil // Mach-O programs and libraries are executable files
 		}
+		if seen++; seen <= done {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return errStop
+		}
 		n, err := rewriteBinaryFile(p, info, o)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: %s: %v\n", rel, err)
 			failed++
-			return nil
-		}
-		if n > 0 {
+		} else if n > 0 {
 			files++
 			words += n
 		}
 		return nil
 	})
+	fmt.Fprintf(os.Stderr, "fwprep: rewrote %d words in %d binaries (%d left as they are)\n", words, files, failed)
+	if errors.Is(err, errStop) {
+		return writeFileAtomic(progress, []byte(binaryRewriteVersion+strconv.Itoa(seen-1)+"\n"))
+	}
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "fwprep: rewrote %d words in %d binaries (%d left as they are)\n", words, files, failed)
-	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
-		return err
-	}
+	os.Remove(progress)
 	return writeFileAtomic(stamp, []byte(binaryRewriteVersion))
 }

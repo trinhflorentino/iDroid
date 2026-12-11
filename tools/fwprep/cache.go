@@ -510,8 +510,10 @@ func rewriteKeptCode(b []byte, maps []mapping, o Options, dir string) (int, erro
 		}
 		switch le.Uint32(b[entryOff:]) {
 		case k.entryWord:
+			// First of all, right after the file: a run stopped after any word has the self-test
+			// trap and its words put back (the app stops a job that runs long).
 			kept[k.entry] = k.entryWord
-			todo = append(todo, change{entryOff, keptCodeBrk})
+			todo = append([]change{{entryOff, keptCodeBrk}}, todo...)
 		case keptCodeBrk:
 		default:
 			continue // another firmware's

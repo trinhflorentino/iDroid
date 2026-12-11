@@ -10,6 +10,7 @@ import (
 	"reflect"
 
 	"github.com/blacktop/go-plist"
+	"time"
 )
 
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
@@ -585,6 +586,7 @@ func ownJobs(root string, lds map[string]any) bool {
 }
 
 func jobCmd(args []string) error {
+	start := time.Now()
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	fl.Parse(args)
@@ -607,7 +609,8 @@ func jobCmd(args []string) error {
 	if err := refreshCacheRewrites(*root, HostOptions()); err != nil {
 		return err
 	}
-	if err := refreshBinaryRewrites(*root, HostOptions()); err != nil {
+	// What is left of the app's wait (GuestFiles.daemonJobs) for the binaries; the rest next time.
+	if err := refreshBinaryRewrites(*root, HostOptions(), start.Add(40*time.Second)); err != nil {
 		return err
 	}
 	return ensureOwnJobs(*root)
