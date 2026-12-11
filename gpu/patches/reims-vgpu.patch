@@ -927,10 +927,10 @@ index 7477f8adb5dc1dd6134519657285bd5543786e80..6de7cf8ff2e6dbe34f58860ca74472a3
  
  # On Windows the OS services are this crate's own (`os/windows.rs`): threads, clocks, and the
 diff --git a/crates/reims-vgpu-vulkan/build.rs b/crates/reims-vgpu-vulkan/build.rs
-index 9ea16b9d2fb80b856049b9919a3f3d7295e0eb3b..c17208ae305a316910c6a6e8caaa7cabc43a86c2 100644
+index 9ea16b9d2fb80b856049b9919a3f3d7295e0eb3b..0fd777f6ecd1ca5746d8cc03d9b8f1a34f593a2f 100644
 --- a/crates/reims-vgpu-vulkan/build.rs
 +++ b/crates/reims-vgpu-vulkan/build.rs
-@@ -239,8 +239,52 @@ fn main() -> Result<(), String> {
+@@ -239,8 +239,55 @@ fn main() -> Result<(), String> {
      }
      write_record(&steps, &out.join(RECORD))?;
      let dir = std::env::var_os("RVG_METALLIB_DIR");
@@ -942,7 +942,14 @@ index 9ea16b9d2fb80b856049b9919a3f3d7295e0eb3b..c17208ae305a316910c6a6e8caaa7cab
 +    // record's sake, so neither answers it: the exporter would otherwise report success with
 +    // nothing written.
 +    println!("cargo:rerun-if-env-changed=RVG_COMMITTED_METALLIBS");
-+    if cfg!(target_os = "macos") {
++    let exporting = std::env::var_os("RVG_METALLIB_EXPORT").is_some();
++    // The variable is the opt-in and nothing else: set, it takes the committed metallibs whether
++    // or not a compiler is installed here, which a Mac that has both is told.
++    let opted_in = std::env::var_os("RVG_COMMITTED_METALLIBS").is_some() && !exporting;
++    // Opted in, nothing of this Mac's Xcode decides what is built, so none of it is watched: a
++    // kept target directory then stays fresh on another machine, where the compiler's path (a
++    // mount of its own since Xcode 26) or its time is another and would build the crate again.
++    if cfg!(target_os = "macos") && !opted_in {
 +        println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
 +        // The compiler a Mac would run is what this script decides from, and its own file is the
 +        // one path that names it without walking the Xcode tree: a selection that moves to an Xcode
@@ -956,10 +963,6 @@ index 9ea16b9d2fb80b856049b9919a3f3d7295e0eb3b..c17208ae305a316910c6a6e8caaa7cab
 +            println!("cargo:rerun-if-changed={}", compiler.display());
 +        }
 +    }
-+    let exporting = std::env::var_os("RVG_METALLIB_EXPORT").is_some();
-+    // The variable is the opt-in and nothing else: set, it takes the committed metallibs whether
-+    // or not a compiler is installed here, which a Mac that has both is told.
-+    let opted_in = std::env::var_os("RVG_COMMITTED_METALLIBS").is_some() && !exporting;
 +    if !cfg!(target_os = "macos") || opted_in {
 +        // `RVG_METALLIB_DIR` is a host's own directory and stays one wherever it is set; a Mac
 +        // never reads it (its builds compile), so on the opt-in path the committed set is the
@@ -985,7 +988,7 @@ index 9ea16b9d2fb80b856049b9919a3f3d7295e0eb3b..c17208ae305a316910c6a6e8caaa7cab
          return copy_checked(&steps, &dir, &out);
      }
      if dir.is_some() {
-@@ -482,6 +526,34 @@ fn xcrun_stdin(tool: &[&str], input: &Path, output: &Path) -> Result<(), String>
+@@ -482,6 +529,34 @@ fn xcrun_stdin(tool: &[&str], input: &Path, output: &Path) -> Result<(), String>
  }
  
  /// Runs `xcrun -sdk macosx <tool...> <input> -o <output>`, failing on a non-zero exit.

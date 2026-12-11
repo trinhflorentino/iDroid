@@ -4,7 +4,7 @@
 // (app/src/.../FirmwareDownload.java) to the root ikernel boots. It is the one place each
 // step is done, on the device and on a computer alike:
 //
-//	fwprep install -firmware DIR -root DIR -ikernel PATH   all of it (what the app runs)
+//	fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]   all of it (what the app runs)
 //	fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] DIR      the shared cache (cache.go)
 //	fwprep registry DEVICETREE OUT.bin                       the IOKit registry (registry.go)
 //	fwprep registry -root DIR [DEVICETREE]                   the root's, again if an older fwprep
@@ -40,6 +40,8 @@ func main() {
 		err = extractCmd(os.Args[2:])
 	case "cache":
 		err = cacheCmd(os.Args[2:])
+	case "camera":
+		err = cameraCmd(os.Args[2:])
 	case "registry":
 		err = registryCmd(os.Args[2:])
 	case "data":
@@ -59,11 +61,12 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH
+	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
        fwprep decrypt IMAGE.aea OUT
        fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] DIR
+       fwprep camera ROOT PROVIDER CAPABILITIES.json
        fwprep registry DEVICETREE OUT.bin
        fwprep registry -root DIR [DEVICETREE]
        fwprep data -root DIR -ikernel PATH [-lockscreen]

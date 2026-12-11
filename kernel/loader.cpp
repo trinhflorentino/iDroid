@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "loader.h"
+#include "identity.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -47,6 +48,13 @@ struct WrMap {
 };
 
 char g_cache_dir[256];
+
+// The cache's main file as the guest names it: in g_cache_dir, wherever that is.
+const char* cache_guest_path() {
+  static char p[320];
+  snprintf(p, sizeof p, "%s/dyld_shared_cache_arm64e", g_cache_dir);
+  return p;
+}
 char g_wr_files[kMaxWrFiles][path::kMax];
 int g_nwr_files = 0;
 WrMap g_wr_maps[kMaxWrMaps];
@@ -165,16 +173,17 @@ void make_dynamic_region(const char* guest_dir) {
   uint32_t objid[2] = {static_cast<uint32_t>(g_cache.ino), static_cast<uint32_t>(g_cache.ino >> 32)};
   memcpy(p + 16, fsid, 8);
   memcpy(p + 24, objid, 8);
+  // The OS cryptex's path is empty where the cache is on the System volume (watchOS).
+  static const char kCryptex[] = "/System/Cryptexes/OS";
+  bool cryptex = strncmp(guest_dir, kCryptex, sizeof kCryptex - 1) == 0;
   uint32_t cryptex_off = 80;
   memcpy(p + 32, &cryptex_off, 4);
-  strcpy(reinterpret_cast<char*>(p + cryptex_off), "/System/Cryptexes/OS");
+  strcpy(reinterpret_cast<char*>(p + cryptex_off), cryptex ? kCryptex : "");
   uint32_t cache_off = 256;
   memcpy(p + 36, &cache_off, 4);
-  strcpy(reinterpret_cast<char*>(p + cache_off),
-         "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e");
+  strcpy(reinterpret_cast<char*>(p + cache_off), cache_guest_path());
   mprotect(p, len, PROT_READ);
-  register_file(g_cache.dev, g_cache.ino, "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e");
-  (void)guest_dir;
+  register_file(g_cache.dev, g_cache.ino, cache_guest_path());
 }
 
 // Where there is a GPU, the window server composites with Metal as it does on a phone:
@@ -199,6 +208,63 @@ void restore_metal_compositor() {
   for (const Word& w : kWords)
     if (*reinterpret_cast<uint32_t*>(w.addr) != w.original && !vm::write_code(w.addr, &w.original, 4))
       fatal("cache code at %#llx: %s", (unsigned long long)w.addr, strerror(errno));
+}
+
+// The same for a cache whose patches fwprep keeps a list of its own for (a watch's: the
+// window server's two, and the face gallery left empty): fwprep wrote what its patches
+// replaced into a file beside the cache when it prepared this firmware (restoreFile in
+// tools/fwprep/cache.go: "uuid HEX", then "ADDRESS WORD" a line), and those words go back, in
+// this process's copy of the pages. Nothing of the firmware is in ikernel for it. The file
+// must be this cache's, by the UUID in the cache's header; a root without one (prepared
+// before fwprep kept it) stays as it is, drawn on the CPU.
+void restore_replaced_words(const char* host_dir) {
+  char p[path::kMax];
+  snprintf(p, sizeof p, "%s/idroid-restore", host_dir);
+  int fd = open(p, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    logf("ikernel: no %s: the window server stays on the CPU", p);
+    return;
+  }
+  char text[4096];
+  ssize_t n = read(fd, text, sizeof text - 1);
+  close(fd);
+  if (n <= 0) return;
+  text[n] = 0;
+  static const char kHex[] = "0123456789abcdef";
+  char uuid[40] = "uuid ";
+  for (int i = 0; i < 16; i++) {
+    uuid[5 + 2 * i] = kHex[g_cache.uuid[i] >> 4];
+    uuid[6 + 2 * i] = kHex[g_cache.uuid[i] & 15];
+  }
+  uuid[37] = '\n';
+  uuid[38] = 0;
+  if (strncmp(text, uuid, 38) != 0) {
+    logf("ikernel: %s is another cache's: the window server stays on the CPU", p);
+    return;
+  }
+  struct Word { uint64_t addr; uint32_t word; };
+  Word words[64];
+  int count = 0;
+  for (char* line = text + 38; *line && count < 64;) {
+    char* end;
+    uint64_t addr = strtoull(line, &end, 16);
+    if (end == line || *end != ' ') break;
+    char* word = end + 1;
+    uint64_t w = strtoull(word, &end, 16);
+    if (end == word || (*end != '\n' && *end != 0) || w > 0xFFFFFFFFull) break;
+    if (!vm::range_in_guest(addr, 4) || (addr & 3)) {
+      logf("ikernel: %s names %#llx, which is not the cache's code: nothing restored", p,
+           (unsigned long long)addr);
+      return;
+    }
+    words[count++] = {addr, static_cast<uint32_t>(w)};
+    line = *end ? end + 1 : end;
+  }
+  for (int i = 0; i < count; i++)
+    if (*reinterpret_cast<uint32_t*>(words[i].addr) != words[i].word &&
+        !vm::write_code(words[i].addr, &words[i].word, 4))
+      fatal("cache code at %#llx: %s", (unsigned long long)words[i].addr, strerror(errno));
+  logf("ikernel: %d words of the cache restored for the GPU (%s)", count, p);
 }
 
 constexpr uint32_t kSvcInsn = 0xD4001001u;           // svc #0x80
@@ -427,6 +493,20 @@ const char* known_path(uint64_t dev, uint64_t ino) {
   return nullptr;
 }
 
+const char* shared_cache_dir() {
+  // iOS keeps the cache in the OS cryptex; watchOS has none and keeps it on the System volume.
+  static const char* const kDirs[] = {"/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+                                      "/System/Library/Caches/com.apple.dyld"};
+  static const char* found = nullptr;
+  if (found) return found;
+  for (const char* d : kDirs) {
+    char guest[path::kMax], host[path::kMax];
+    snprintf(guest, sizeof guest, "%s/dyld_shared_cache_arm64e", d);
+    if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) return found = d;
+  }
+  return found = kDirs[0];
+}
+
 void map_shared_cache(const char* guest_dir) {
   g_nknown = 0;
   g_cache = SharedCache{};
@@ -451,7 +531,9 @@ void map_shared_cache(const char* guest_dir) {
     map_cache_file(p, false);
   }
   closedir(d);
-  if (gpu::present()) restore_metal_compositor();
+  if (gpu::present()) {
+    if (identity::phone()) restore_metal_compositor(); else restore_replaced_words(host);
+  }
   patch_shared_cache_fast_svc();
   make_dynamic_region(guest_dir);
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
@@ -498,8 +580,7 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   if (g_cache_ready && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
     g_nknown = 0;
-    register_file(g_cache.dev, g_cache.ino,
-                  "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e");
+    register_file(g_cache.dev, g_cache.ino, cache_guest_path());
     for (int f = 0; f < g_nwr_files; ++f) {
       int fd = open(g_wr_files[f], O_RDONLY | O_CLOEXEC);
       if (fd < 0) fatal("open %s: %s", g_wr_files[f], strerror(errno));

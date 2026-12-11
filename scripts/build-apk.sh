@@ -51,8 +51,13 @@ if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bu
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/host/bin/reims-vgpu-compile
   mkdir -p "$O/assets/gpu"
   cp -R build/gpu/bundle/reims-graphics.bundle "$O/assets/gpu/"
+  # The watch's (build-gpu.sh bundle), where it is built.
+  if [ -d build/gpu/bundle-watch/reims-graphics.bundle ]; then
+    mkdir -p "$O/assets/gpu-watch"
+    cp -R build/gpu/bundle-watch/reims-graphics.bundle "$O/assets/gpu-watch/"
+  fi
   (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
-    lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu)
+    lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu $([ -d assets/gpu-watch ] && echo assets/gpu-watch))
   # Turnip and what loads it (scripts/build-gpu.sh driver), which the host takes where the
   # device's own driver is below the floor (app/src/.../Gpu.java), with their licenses.
   if [ -f build/gpu/driver/libvulkan_freedreno.so ]; then
@@ -94,6 +99,13 @@ if [ -f "$O/lib/arm64-v8a/libvulkan_freedreno.so" ]; then
   mkdir -p "$O/assets"
   cat build/gpu/driver/LICENSES.txt >> "$O/assets/NOTICES.txt"
   (cd "$O" && zip -q base.apk assets/NOTICES.txt)
+fi
+if [ -f build/camera/ISP.mediacapture ]; then
+  mkdir -p "$O/assets/camera"
+  cp build/camera/ISP.mediacapture "$O/assets/camera/"
+  (cd "$O" && zip -q base.apk assets/camera/ISP.mediacapture)
+else
+  echo "build-apk.sh: no build/camera/ISP.mediacapture: guest camera unavailable"
 fi
 # The speaker's driver (scripts/build-audio.sh), which the app puts into the root at every boot
 # (app/src/.../GuestFiles.java).

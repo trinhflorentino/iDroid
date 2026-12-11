@@ -104,6 +104,24 @@ build_bundle() {
     : > "$B/wire-version-$WIRE"
     codesign --force --sign - "$B"
     echo "built $B (wire $WIRE)"
+    # The watch's: the same objects linked once more and marked as watchOS's. The watchOS SDK
+    # has no Metal, IOKit or IOSurface to build against; the watch's firmware has all three
+    # under the same names, less two constants of Metal that compat/watch defines.
+    local W=$GPU_OUT/bundle-watch/reims-graphics.bundle
+    rm -rf "$W"; mkdir -p "$W"
+    xcrun clang -arch arm64e -isysroot "$SDK" -miphoneos-version-min="$MIN" -fobjc-arc -Os -Wall -Werror \
+        -c "$COMPAT/watch/RgfxWatchCompat.m" -o "$OBJ/watch-compat.obj"
+    xcrun clang++ -arch arm64e -isysroot "$SDK" -miphoneos-version-min="$MIN" -fobjc-arc \
+        -Wl,-objc_stubs_small -bundle -undefined dynamic_lookup \
+        -framework Metal -framework Foundation -framework IOKit -framework IOSurface \
+        -F "$COMPAT" -framework IOGPU "$OBJ"/*.o "$OBJ/watch-compat.obj" -o "$W/reims-graphics.ios"
+    xcrun vtool -set-build-version watchos "${WATCHOS_MIN:-27.0}" "${WATCHOS_MIN:-27.0}" -replace \
+        -output "$W/reims-graphics" "$W/reims-graphics.ios"
+    rm "$W/reims-graphics.ios"
+    sed -e 's/MacOSX/WatchOS/' "$SRC/Info.plist" > "$W/Info.plist"
+    : > "$W/wire-version-$WIRE"
+    codesign --force --sign - "$W"
+    echo "built $W"
 }
 
 build_host() {

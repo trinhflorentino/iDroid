@@ -1,0 +1,121 @@
+utimensat: r=0 errno=0
+after utimensat: access 1700000100.123456789 modification 1700000200.987654321
+utimensat, the access time omitted: r=0 errno=0
+after the access time omitted: access 1700000100.123456789 modification 1700000250.000000001
+utimensat of the current time: r=0 errno=0
+the modification time: r=0 errno=0
+after the modification time: access 1700000100.123456789 modification 1700000300.000000005
+the modification time, with bytes after it: r=0 errno=0
+after the one with bytes after it: access 1700000100.123456789 modification 1700000350.000000007
+creation, modification, access, Finder info, mode, flags: r=0 errno=0
+times after the six: access 1700000500.000000000 modification 1700000400.000000000
+mode and flags after the six: mode 640 flags 0x8000
+a mode with the type's bits: r=0 errno=0
+no flags: r=0 errno=0
+mode and flags after that: mode 600 flags 0
+fsetattrlist: r=0 errno=0
+after fsetattrlist: access 1700000500.000000000 modification 1700000600.000000005
+fsetattrlist of -1: r=-1 errno=9
+fsetattrlist of a closed descriptor: r=-1 errno=9
+utimensat of a link: r=0 errno=0
+the link after it: modification 1700000800.000000000
+the file after it: access 1700000500.000000000 modification 1700000600.000000005
+the modification time through a link: r=0 errno=0
+the file after that: access 1700000500.000000000 modification 1700000900.000000005
+the link after that: modification 1700000800.000000000
+a missing file: r=-1 errno=2
+a missing file, nothing to set: r=-1 errno=2
+a missing file, an attribute that cannot be set: r=-1 errno=2
+nothing to set: r=0 errno=0
+a buffer too short: r=-1 errno=22
+the second attribute cut short: r=-1 errno=22
+an attribute that cannot be set: r=-1 errno=22
+the attributes returned: r=-1 errno=22
+an attribute that cannot be set, no buffer: r=-1 errno=22
+a count of 4 bitmaps: r=-1 errno=22
+an attribute of a directory: r=-1 errno=22
+an attribute of a file: r=-1 errno=22
+the device type: r=-1 errno=22
+an attribute of a fork: r=-1 errno=22
+after all that was refused: access 1700000500.000000000 modification 1700000900.000000005
+no buffer: r=-1 errno=14
+a buffer that cannot be read: r=-1 errno=14
+a buffer half of which can be read: r=-1 errno=14
+a buffer that ends where it can be read: r=0 errno=0
+no list: r=-1 errno=14
+a list that cannot be read: r=-1 errno=14
+a list that cannot be read, of a missing file: r=-1 errno=2
+no path: r=-1 errno=14
+a path that cannot be read: r=-1 errno=14
+a path that does not end where it can be read: r=-1 errno=14
+a path of 2047 bytes: r=-1 errno=63
+an empty path: r=-1 errno=2
+a buffer of 8192 bytes: r=0 errno=0
+a buffer of 8193 bytes: r=-1 errno=12
+a buffer of 8193 bytes, nothing to set: r=0 errno=0
+a second of nanoseconds: r=0 errno=0
+after a second of nanoseconds: access 1700000100.123456789 modification 1700001001.000000000
+nanoseconds below zero: r=0 errno=0
+after nanoseconds below zero: access 1700000100.123456789 modification 1700000999.999999999
+0x3fffffff nanoseconds: r=0 errno=0
+after 0x3fffffff nanoseconds: access 1700000100.123456789 modification 1700001001.073741823
+the last second and a second of nanoseconds: r=0 errno=0
+the first second and nanoseconds below zero: r=0 errno=0
+the owner it has: r=0 errno=0
+the group it has: r=0 errno=0
+another owner: r=-1 errno=1
+the owner -1: r=-1 errno=1
+the group -1: r=-1 errno=1
+a group it is not in: r=-1 errno=1
+owner and group after those: as before
+a flag of the superuser's: r=-1 errno=1
+times of another's file: r=-1 errno=13
+the mode of another's file: r=-1 errno=13
+the flags of another's file: r=-1 errno=1
+a path from a file's descriptor: r=-1 errno=20
+a path from a closed descriptor: r=-1 errno=9
+a path from the root, with a file's descriptor: r=0 errno=0
+the file after those: access 1700000100.123456789 modification 1700000900.000000005
+a file with a slash after it: r=-1 errno=20
+a directory with a slash after it: r=0 errno=0
+a link to a directory with a slash after it, itself: r=0 errno=0
+the directory after those: modification 1700000960.000000005
+the file after the slashes: access 1700000100.123456789 modification 1700000900.000000005
+a time and no ACL, up to the count: r=-1 errno=22
+after a time and no ACL, up to the count: access 1700000100.123456789 modification 1700000900.000000005
+a time and no ACL: r=0 errno=0
+after a time and no ACL: access 1700000100.123456789 modification 1700000970.000000000
+a time and an ACL without its magic: r=-1 errno=22
+after a time and an ACL without its magic: access 1700000100.123456789 modification 1700000970.000000000
+fsetattrlist of a link's descriptor: r=0 errno=0
+the link after its descriptor: modification 1700000990.000000005
+the file after the link's descriptor: access 1700000100.123456789 modification 1700000970.000000000
+an ACL before its reference: r=-1 errno=22
+after an ACL before its reference: access 1700000100.123456789 modification 1700000970.000000000
+fsetattrlist of a socket: r=-1 errno=22
+fsetattrlist of a socket, nothing to set: r=-1 errno=22
+fsetattrlist of a pipe, nothing to set: r=-1 errno=22
+fsetattrlist of a kqueue, nothing to set: r=-1 errno=22
+the owner it has, of a set-user-id file: r=0 errno=0
+the set-user-id file after the owner it has: mode 600 flags 0
+make the file immutable: r=0 errno=0
+a time of an immutable file: r=-1 errno=1
+the mode of an immutable file: r=-1 errno=1
+the immutable file after those: access 1700000100.123456789 modification 1700000970.000000000
+a time and no flags, of an immutable file: r=0 errno=0
+the file after a time and no flags: access 1700000100.123456789 modification 1700000996.000000000
+the link itself: r=0 errno=0
+the link after its own time: modification 1700001100.000000005
+the file after the link's own time: access 1700000100.123456789 modification 1700000996.000000000
+no link anywhere, and none: r=0 errno=0
+no link anywhere, a link on the way: r=-1 errno=62
+no link anywhere, a link at the end: r=0 errno=0
+the link after no link anywhere: modification 1700001200.000000005
+the file after no link anywhere: access 1700000100.123456789 modification 1700000996.000000000
+beneath, and below: r=0 errno=0
+beneath, up and down inside: r=0 errno=0
+beneath, through a link inside: r=0 errno=0
+beneath, out and back: r=-1 errno=107
+beneath, the directory above: r=-1 errno=107
+beneath, from the root: r=-1 errno=107
+end: reached

@@ -69,13 +69,43 @@ final class BatteryLink {
         new Thread(this::run, "battery-link").start();
     }
 
+    /**
+     * A watch is on a wrist, not on its charger, whatever this phone is plugged into: a watch
+     * that charges goes to Nightstand mode whenever it is left alone. So the watch is told the
+     * battery's level and that it discharges, unless Settings says it is on its charger (a file
+     * `watch-on-charger` in the app's files).
+     */
+    static boolean watchOnCharger(Context c) {
+        return new File(c.getFilesDir(), "watch-on-charger").exists();
+    }
+
+    static void setWatchOnCharger(Context c, boolean on) {
+        File f = new File(c.getFilesDir(), "watch-on-charger");
+        try {
+            if (on) f.createNewFile(); else f.delete();
+        } catch (java.io.IOException e) {
+            android.util.Log.w("iDroid", "cannot keep the watch's charger setting", e);
+        }
+        synchronized (BatteryLink.class) {
+            if (instance != null && instance.lastIntent != null) instance.publish(instance.lastIntent);
+        }
+    }
+
+    private volatile Intent lastIntent;
+
     /** One reading, as kernel/hostlink.h says: the values Android gives, little-endian. */
     private void publish(Intent i) {
+        lastIntent = i;
         int level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
         int scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
         if (level < 0 || scale <= 0) return;
         int percent = Math.max(0, Math.min(100, level * 100 / scale));
         int status = i.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN);
+        int plugged = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+        if (Device.current(app) == Device.WATCH && !watchOnCharger(app)) {
+            status = BatteryManager.BATTERY_STATUS_DISCHARGING;
+            plugged = 0;
+        }
         BatteryManager bm = app.getSystemService(BatteryManager.class);
         // Microamperes, by the documentation; the sign is not the same from one vendor to
         // the next, the charging status is: into the battery while it charges, out otherwise.
@@ -89,7 +119,7 @@ final class BatteryLink {
         b.putInt(MAGIC);
         b.putInt(percent);
         b.putInt(status);
-        b.putInt(i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0));
+        b.putInt(plugged);
         b.putInt(i.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true) ? 1 : 0);
         b.putInt(i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0));
         b.putInt(i.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0));

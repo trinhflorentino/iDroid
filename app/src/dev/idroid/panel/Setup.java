@@ -34,9 +34,14 @@ final class Setup {
      * Free storage the whole installation needs, measured where the firmware goes: the
      * download, the images it holds and the files unpacked from them, at the most at once.
      */
-    static final long STORAGE_NEEDED = 50_000_000_000L;
+    static long storageNeededWhole(Context c) {
+        return Device.current(c).storageNeeded;
+    }
+
     /** From an IPSW already on the phone: the same, less the download, which is read in place. */
-    static final long STORAGE_NEEDED_LOCAL = STORAGE_NEEDED - FirmwareDownload.TOTAL;
+    static long storageNeededLocal(Context c) {
+        return storageNeededWhole(c) - FirmwareDownload.total(c);
+    }
     /** Less memory than an 8 GB device reports (part of it is the kernel's and the GPU's). */
     static final long MEMORY_RECOMMENDED = 7L << 30;
     /** The processor's features ikernel needs (README): LSE atomics. */
@@ -70,6 +75,7 @@ final class Setup {
      * layout. SpringBoard writes IconState.plist once it reaches the Home Screen.
      */
     static boolean firstBoot(Context c) {
+        if (Device.current(c) != Device.PHONE) return false;  // no SpringBoard, and no such wait
         return !new File(Kernel.home(c), "root/private/var/mobile/Library/SpringBoard/IconState.plist").exists();
     }
 
@@ -166,12 +172,12 @@ final class Setup {
     }
 
     /**
-     * Free storage still needed to download and install the firmware: STORAGE_NEEDED less
-     * what is already in files/firmware/, floored at STORAGE_NEEDED_LOCAL for unpacking.
+     * Free storage still needed to download and install the firmware: storageNeededWhole less
+     * what is already in the firmware directory, floored at storageNeededLocal for unpacking.
      */
     static long storageNeeded(Context c) {
-        long have = Math.max(0L, Math.min(FirmwareDownload.have(c), FirmwareDownload.TOTAL));
-        return STORAGE_NEEDED - have;
+        long have = Math.max(0L, Math.min(FirmwareDownload.have(c), FirmwareDownload.total(c)));
+        return storageNeededWhole(c) - have;
     }
 
     /** For testing the guide on a device without the room: a file `setup-ignore-space` beside the root. */
@@ -179,9 +185,9 @@ final class Setup {
         return storageOk(c, storageNeeded(c));
     }
 
-    /** Room to install from an IPSW on the phone (STORAGE_NEEDED_LOCAL). */
+    /** Room to install from an IPSW on the phone (storageNeededLocal). */
     static boolean storageOkLocal(Context c) {
-        return storageOk(c, STORAGE_NEEDED_LOCAL);
+        return storageOk(c, storageNeededLocal(c));
     }
 
     private static boolean storageOk(Context c, long needed) {

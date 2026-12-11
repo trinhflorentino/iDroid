@@ -217,6 +217,12 @@ var added = map[string][]kv{
 		// iBoot writes the panel's UI scale here (3: @3x, 390 x 844 points on this panel);
 		// MobileGestalt's main-screen-scale and with it every UIKit size come from it.
 		{"display-scale", vData(u32(3))},
+	},
+}
+
+// The phone's alone, set by buildRegistry for the phone's tree.
+var phoneAdded = map[string][]kv{
+	"chosen": {
 		// The fuse state iBoot reports. The template has zeros; this is a production-fused
 		// device that has been demoted (certificate production/secure, effective AP
 		// production status 0). It is the closest real state to this environment, where
@@ -232,6 +238,22 @@ var added = map[string][]kv{
 		{"effective-security-mode-sep", vData(u32(1))},
 	},
 }
+
+// What differs on a watch (Watch7,1: S9, board 8): the chip, and a panel at @2x. Set by
+// buildRegistry for the tree it is given. The watch's tree keeps the fuse state its template has:
+// the phone's stands in for an activation a phone needs before SpringBoard shows its Home Screen,
+// and nothing of a watch's boot here was found to need one (its setup is pairing, which the
+// firmware's own ForceNoBuddy leaves out: data.go).
+var watchFills = map[string][]byte{
+	"chip-id":                 u32(0x8310),
+	"board-id":                u32(0x08),
+	"regulatory-model-number": []byte("A2978\x00"),
+}
+var watchAdded = map[string][]kv{
+	"chosen": {{"display-scale", vData(u32(2))}},
+}
+var deviceFills map[string][]byte
+var deviceAdded map[string][]kv
 
 // Nodes left out: hardware whose absence the system handles (xART: no gigalocker, no SEP
 // object storage).
@@ -254,7 +276,9 @@ func dtToNodes(n *dtNode, id *ids) *regNode {
 	var props vDict
 	for _, p := range n.props {
 		if p.placeholder {
-			if f, ok := fills[p.name]; ok {
+			if f, ok := deviceFills[p.name]; ok {
+				props.set(p.name, vData(f))
+			} else if f, ok := fills[p.name]; ok {
 				props.set(p.name, vData(f))
 			}
 			continue
@@ -266,6 +290,9 @@ func dtToNodes(n *dtNode, id *ids) *regNode {
 		name = cstr(v)
 	}
 	for _, e := range added[name] {
+		props.set(e.k, e.v)
+	}
+	for _, e := range deviceAdded[name] {
 		props.set(e.k, e.v)
 	}
 	r := &regNode{name: name, class: "IOService", chain: []string{"IOService", "IORegistryEntry", "OSObject"},
@@ -304,8 +331,39 @@ func volumeUUID(bsd string) string {
 	return fmt.Sprintf("D27A%08X-0000-4000-8000-000000000001", h.Sum32()%0xFFFFFFFF)
 }
 
-func buildRegistry(dt *dtNode) *regNode {
+func cameraServices(id *ids) []*regNode {
+	return []*regNode{
+		service("iDroidPreviewScaler", "AppleM2ScalerCSCDriver", base, vDict{
+			{"IOSurfaceAcceleratorCapabilitiesDict", vDict{
+				{"IOSurfaceAcceleratorFilterHorizontalTapsCount", vNum(2)},
+				{"IOSurfaceAcceleratorFilterVerticalTapsCount", vNum(2)},
+				{"IOSurfaceAcceleratorFilterHorizontalPhasesCount", vNum(256)},
+				{"IOSurfaceAcceleratorFilterVerticalPhasesCount", vNum(256)},
+				{"IOSurfaceAcceleratorFilterCoefficientsPrePointBits", vNum(2)},
+				{"IOSurfaceAcceleratorFilterCoefficientsPostPointBits", vNum(8)},
+				{"IOSurfaceAcceleratorCapabilitiesSymmetricScaling", vBool(false)},
+				{"IOSurfaceAcceleratorCapabilitiesMaxHUpscale", vNum(4)},
+				{"IOSurfaceAcceleratorCapabilitiesMaxVUpscale", vNum(4)},
+				{"IOSurfaceAcceleratorCapabilitiesMaxHDownscale", vNum(4)},
+				{"IOSurfaceAcceleratorCapabilitiesMaxVDownscale", vNum(4)},
+				{"IOSurfaceAcceleratorCapabilitiesMinSourceWidth", vNum(2)},
+				{"IOSurfaceAcceleratorCapabilitiesMinSourceHeight", vNum(2)},
+				{"IOSurfaceAcceleratorCapabilitiesMinDestWidth", vNum(2)},
+				{"IOSurfaceAcceleratorCapabilitiesMinDestHeight", vNum(2)},
+			}},
+		}, id),
+		service("iDroidCamera", "AppleCamera", base, vDict{{"FirmwareLoaded", vBool(true)}}, id),
+	}
+}
+
+func buildRegistry(dt *dtNode, camera bool) *regNode {
 	id := &ids{0x100000100}
+	deviceFills, deviceAdded = nil, phoneAdded
+	m, _ := dt.prop("model")
+	watch := strings.HasPrefix(cstr(m), "Watch")
+	if watch {
+		deviceFills, deviceAdded = watchFills, watchAdded
+	}
 	tree := dtToNodes(dt, id)
 	// Only services the kernel implements (or that are harmless when present) are published:
 	// a published service sends its clients down the hardware path.
@@ -318,9 +376,14 @@ func buildRegistry(dt *dtNode) *regNode {
 		service("IOCoreSurfaceRoot", "IOSurfaceRoot", base, nil, id), // IOSurface matches it by this name
 		service("AppleSEPManager", "AppleSEPManager", base, nil, id),
 		service("AppleKeyStore", "AppleKeyStore", base, nil, id),
+	}
+	if camera {
+		services = append(services, cameraServices(id)...)
+	}
+	services = append(services,
 		service("IOKitDiagnostics", "IOKitDiagnostics", base, nil, id),
 		service("IOUserServer", "IOUserServer", base, nil, id),
-	}
+	)
 	// Storage: the NVMe-backed APFS container and its volumes, as the boot sees them.
 	media := []string{"IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"}
 	const apfsContent = "41504653-0000-11AA-AA11-00306543ECAC"
@@ -379,23 +442,12 @@ func buildRegistry(dt *dtNode) *regNode {
 	// with firmware and calibration that are not here; a touch screen that reports
 	// finished digitizer events is what the host's touches amount to. Buttons: the side
 	// and volume buttons, keys of the consumer page.
-	hidChain := append([]string{"IOHIDEventDriver", "IOHIDEventService"}, base...)
-	hid := func(name, product string, page, usage uint64, extra vDict) *regNode {
-		props := vDict{{"IOClass", vStr("IOHIDEventDriver")}, {"IOProviderClass", vStr("IOHIDInterface")},
-			{"IOUserClientClass", vStr("IOHIDEventServiceUserClient")},
-			{"HIDServiceSupport", vBool(true)}, {"Built-In", vBool(true)},
-			{"Transport", vStr("SPI")}, {"Product", vStr(product)}, {"Manufacturer", vStr("Apple Inc.")},
-			{"VendorID", vNum(0x05AC)}, {"ProductID", vNum(0)}, {"LocationID", vNum(0)},
-			{"PrimaryUsagePage", vNum(page)}, {"PrimaryUsage", vNum(usage)},
-			{"DeviceUsagePairs", vArray{vDict{{"DeviceUsagePage", vNum(page)}, {"DeviceUsage", vNum(usage)}}}},
-			{"ReportInterval", vNum(8333)}}
-		for _, e := range extra {
-			props.set(e.k, e.v)
-		}
-		return &regNode{name: name, class: "IOHIDEventDriver", chain: hidChain, planes: 1, id: id.take(), props: props}
+	services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
+	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
+	// The motion sensors: the phone's (a watch's are not fed by anything yet).
+	if !watch {
+		services = append(services, motionServices(id)...)
 	}
-	services = append(services, hid("touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
-	services = append(services, hid("buttons", "Buttons", 0x0C, 0x01, nil))
 
 	services = append(services, batteryService(id))
 
@@ -446,11 +498,20 @@ func buildRegistry(dt *dtNode) *regNode {
 			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
 				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)}}})
 	}
-	platform := &regNode{name: "D27AP", class: "AppleARMPE",
+	// The platform expert is named after the board and carries the device tree root's model
+	// and compatible; a tree without them is taken for the phone's.
+	model, compatible, board := []byte("iPhone14,7\x00"), []byte("D27AP\x00iPhone14,7\x00AppleARM\x00"), "D27AP"
+	if m, ok := dt.prop("model"); ok && len(m) > 1 {
+		model = m
+	}
+	if c, ok := dt.prop("compatible"); ok && len(c) > 1 {
+		compatible, board = c, cstr(c)
+	}
+	platform := &regNode{name: board, class: "AppleARMPE",
 		chain: []string{"AppleARMPE", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),
 		props: vDict{{"IOPlatformSerialNumber", vStr("F2LXJ0NN0D27")},
 			{"IOPlatformUUID", vStr("6B0E3C9A-1D27-4F2A-9C11-D27A00000001")},
-			{"model", vData("iPhone14,7\x00")}, {"compatible", vData("D27AP\x00iPhone14,7\x00AppleARM\x00")},
+			{"model", vData(model)}, {"compatible", vData(compatible)},
 			{"IOPolledInterface", vStr("")}},
 		children: services}
 	return &regNode{name: "Root", class: "IORegistryEntry", chain: []string{"IORegistryEntry", "OSObject"}, planes: 3,
@@ -491,6 +552,36 @@ const (
 type ser struct{ out []byte }
 
 func (s *ser) word(w uint32) { s.out = le.AppendUint32(s.out, w) }
+func hidService(id *ids, name, product string, page, usage uint64, extra vDict) *regNode {
+	props := vDict{{"IOClass", vStr("IOHIDEventDriver")}, {"IOProviderClass", vStr("IOHIDInterface")},
+		{"IOUserClientClass", vStr("IOHIDEventServiceUserClient")},
+		{"HIDServiceSupport", vBool(true)}, {"Built-In", vBool(true)},
+		{"Transport", vStr("SPI")}, {"Product", vStr(product)}, {"Manufacturer", vStr("Apple Inc.")},
+		{"VendorID", vNum(0x05AC)}, {"ProductID", vNum(0)}, {"LocationID", vNum(0)},
+		{"PrimaryUsagePage", vNum(page)}, {"PrimaryUsage", vNum(usage)},
+		{"DeviceUsagePairs", vArray{vDict{{"DeviceUsagePage", vNum(page)}, {"DeviceUsage", vNum(usage)}}}},
+		{"ReportInterval", vNum(8333)}}
+	for _, e := range extra {
+		props.set(e.k, e.v)
+	}
+	return &regNode{name: name, class: "IOHIDEventDriver", chain: cat(base, "IOHIDEventDriver", "IOHIDEventService"),
+		planes: 1, id: id.take(), props: props}
+}
+
+// Motion: the AOP's sensors with the usage pairs the DeviceTree gives them (device-usage-page,
+// device-usage of aop/iop-aop-nub/accel, gyro, compass), and what the AOP works out from them
+// itself, as locationd looks it up: device motion on Apple's motion page (whose latest sample
+// locationd reads through IOHIDLib's FastPath) and the sensor page's device orientation. All
+// fed by the host's sensors.
+func motionServices(id *ids) []*regNode {
+	return []*regNode{hidService(id, "accel", "Accelerometer", 0xFF00, 0x03, nil),
+		hidService(id, "gyro", "Gyro", 0xFF00, 0x09, nil),
+		hidService(id, "compass", "Compass", 0xFF00, 0x0A, nil),
+		hidService(id, "devicemotion", "Device Motion", 0xFF0C, 0x05, vDict{
+			{"IOCFPlugInTypes", vDict{{"0B842ADD-C395-4352-95F6-6585EB515623", vStr("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin")}}}}),
+		hidService(id, "orientation", "Device Orientation", 0x20, 0x8A, nil)}
+}
+
 func (s *ser) bytes(b []byte) {
 	s.out = append(s.out, b...)
 	for len(s.out)%4 != 0 {
@@ -574,17 +665,30 @@ func readDeviceTree(path string) (*dtNode, []byte, error) {
 }
 
 // makeRegistry turns the phone's DeviceTree (an IM4P, or its payload) into registry.bin.
-func makeRegistry(devicetree, out string) error {
+func makeRegistry(devicetree, out string, camera bool) error {
 	dt, _, err := readDeviceTree(devicetree)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(out, serializeRegistry(nodeValue(buildRegistry(dt))), 0o644)
+	return os.WriteFile(out, serializeRegistry(nodeValue(buildRegistry(dt, camera))), 0o644)
 }
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "3\n"
+const registryVersion = "5\n"
+
+// The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
+// the watches' registries again and leaves the phones' (which keep no tree to make one from
+// where an older fwprep installed them).
+const watchRegistryVersion = "3.1\n"
+
+// stampFor is the version a registry made from this tree is stamped with.
+func stampFor(dt *dtNode) string {
+	if m, _ := dt.prop("model"); strings.HasPrefix(cstr(m), "Watch") {
+		return watchRegistryVersion
+	}
+	return registryVersion
+}
 
 // Where a root keeps its registry, the stamp of the version that made it, and the device
 // tree it was made from.
@@ -600,15 +704,18 @@ const (
 func refreshRegistry(root, tree string) (bool, error) {
 	dir := filepath.Join(root, registryDir)
 	stamp, err := os.ReadFile(filepath.Join(dir, registryStamp))
-	if err == nil && string(stamp) == registryVersion {
-		return false, nil
-	}
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
 	}
 	dt, _, keptErr := readDeviceTree(filepath.Join(dir, registryTree))
 	if keptErr == nil {
+		if string(stamp) == stampFor(dt) {
+			return false, nil
+		}
 		return true, writeRegistry(dir, dt, nil)
+	}
+	if err == nil && string(stamp) == registryVersion {
+		return false, nil
 	}
 	if tree != "" {
 		return true, installRegistry(root, tree)
@@ -617,8 +724,8 @@ func refreshRegistry(root, tree string) (bool, error) {
 		return false, fmt.Errorf("read retained device tree: %w", keptErr)
 	}
 	switch string(stamp) {
-	case "", "1\n", "2\n":
-		return true, migrateBatteryRegistry(dir)
+	case "", "1\n", "2\n", "3\n", "4\n":
+		return true, migrateRegistry(dir)
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)
 	}
@@ -644,14 +751,17 @@ func writeRegistry(dir string, dt *dtNode, keepTree []byte) error {
 			return err
 		}
 	}
-	return writeRegistryAndStamp(dir, nodeValue(buildRegistry(dt)))
+	if err := writeIdentity(dir, dt); err != nil {
+		return err
+	}
+	return writeRegistryAndStamp(dir, nodeValue(buildRegistry(dt, false)), stampFor(dt))
 }
 
-func writeRegistryAndStamp(dir string, v value) error {
+func writeRegistryAndStamp(dir string, v value, stamp string) error {
 	if err := writeFileAtomic(filepath.Join(dir, registryFile), serializeRegistry(v)); err != nil {
 		return err
 	}
-	return writeFileAtomic(filepath.Join(dir, registryStamp), []byte(registryVersion))
+	return writeFileAtomic(filepath.Join(dir, registryStamp), []byte(stamp))
 }
 
 func writeFileAtomic(path string, data []byte) error {
@@ -678,9 +788,10 @@ func writeFileAtomic(path string, data []byte) error {
 func registryCmd(args []string) error {
 	fl := flag.NewFlagSet("registry", flag.ExitOnError)
 	root := fl.String("root", "", "the root whose registry to make again if an older fwprep made it")
+	camera := fl.Bool("camera", false, "include the experimental D27 camera and preview scaler in an output registry")
 	fl.Parse(args)
 	if *root != "" {
-		if fl.NArg() > 1 {
+		if *camera || fl.NArg() > 1 {
 			usage()
 		}
 		made, err := refreshRegistry(*root, fl.Arg(0))
@@ -692,5 +803,5 @@ func registryCmd(args []string) error {
 	if fl.NArg() != 2 {
 		usage()
 	}
-	return makeRegistry(fl.Arg(0), fl.Arg(1))
+	return makeRegistry(fl.Arg(0), fl.Arg(1), *camera)
 }

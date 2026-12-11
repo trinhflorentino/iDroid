@@ -9,41 +9,36 @@ import (
 	"os"
 )
 
-// The members install reads, the device tree first; the images are read in place, so
-// they must be stored, not compressed.
-var localMembers = []struct {
+type ipswMember struct {
 	name   string
 	size   uint64
 	stored bool
-}{
-	{deviceTreeDir + deviceTree, deviceTreeSize, false},
-	{cryptexImage, cryptexSize, true},
-	{systemImage, systemSize, true},
 }
 
 type localIPSW struct {
 	source  io.ReaderAt
 	size    int64
 	members map[string]*zip.File
+	tree_   string // the device tree's member
 }
 
-func openLocalIPSW(f *os.File) (*localIPSW, error) {
+func openLocalIPSW(f *os.File, fw firmwareSet) (*localIPSW, error) {
 	size, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
 		return nil, fmt.Errorf("local IPSW must be seekable: %w", err)
 	}
-	if size != ipswSize {
-		return nil, fmt.Errorf("wrong IPSW size: %d (expected %d)", size, ipswSize)
+	if size != fw.ipswSize {
+		return nil, fmt.Errorf("wrong IPSW size: %d (expected %d)", size, fw.ipswSize)
 	}
-	return parseLocalIPSW(f, size)
+	return parseLocalIPSW(f, size, fw.members())
 }
-func parseLocalIPSW(source io.ReaderAt, size int64) (*localIPSW, error) {
+func parseLocalIPSW(source io.ReaderAt, size int64, members []ipswMember) (*localIPSW, error) {
 	z, err := zip.NewReader(source, size)
 	if err != nil {
 		return nil, err
 	}
-	a := &localIPSW{source, size, map[string]*zip.File{}}
-	for _, m := range localMembers {
+	a := &localIPSW{source, size, map[string]*zip.File{}, members[0].name}
+	for _, m := range members {
 		for _, f := range z.File {
 			if f.Name != m.name {
 				continue
@@ -76,7 +71,7 @@ func (a *localIPSW) section(name string) (io.ReaderAt, int64, error) {
 	return io.NewSectionReader(a.source, off, n), n, nil
 }
 func (a *localIPSW) tree() ([]byte, error) {
-	f := a.members[localMembers[0].name]
+	f := a.members[a.tree_]
 	r, err := f.Open()
 	if err != nil {
 		return nil, err

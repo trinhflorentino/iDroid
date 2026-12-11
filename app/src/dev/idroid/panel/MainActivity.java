@@ -15,7 +15,7 @@ import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedDispatcher;
 
 /**
- * The iPhone that runs on this device: boots it (Kernel) and shows its screen, on the whole
+ * The iPhone (or the Apple Watch: Device) that runs on this device: boots it (Kernel) and shows its screen, on the whole
  * of this one's, with its sound. The Android volume keys are the phone's volume keys; there
  * is no side button (iOS is set not to lock: tools/fwprep/data.go).
  */
@@ -25,8 +25,27 @@ public final class MainActivity extends Activity {
 
     private PanelLink link;
     private AudioLink sound;
+    private CameraLink camera;
+    private VolumeLink volume;          // iOS's volume, for the phone's media volume
+    private android.media.AudioManager audio;
+    private int maxVolume;
+    private float guestVolume = -1;  // iOS's, the last said
+    private float sentVolume = -1;   // what the phone last told iOS
+    private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
     private HomeReady homeReady;
+    private boolean watch;
+    private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
+    private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
+
+    /** The watch's case around its panel, with the Digital Crown and the side button (WatchCase). */
+    private android.view.View withWatchCase(PanelView panel) {
+        android.widget.FrameLayout all = new android.widget.FrameLayout(this);
+        all.addView(panel);
+        all.addView(new WatchCase(this, panel, () -> link));
+        return all;
+    }
+
     private final Runnable reapplyImmersive = () -> {
         if (!hasWindowFocus() || isFinishing() || isInMultiWindowMode()) return;
         if (Build.VERSION.SDK_INT >= 30 && !shouldRehideSystemBarsApi30()) return;
@@ -48,11 +67,15 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 28) configureDisplayCutout();
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
 
+        audio = getSystemService(android.media.AudioManager.class);
+        maxVolume = Math.max(1, audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
         panel = new PanelView(this);
-        link = new PanelLink(panel);
+        link = new PanelLink(panel, this);
         panel.setLink(link);
-        homeReady = new HomeReady(this, panel);
-        setContentView(panel);
+        watch = Device.current(this) == Device.WATCH;
+        // The watch's system has no daemon of ours to say its face is up (PanelView waits instead).
+        if (!watch) homeReady = new HomeReady(this, panel);
+        if (watch) setContentView(withWatchCase(panel)); else setContentView(panel);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
@@ -129,8 +152,8 @@ public final class MainActivity extends Activity {
         }
         int usage;
         switch (e.getKeyCode()) {
-            case KeyEvent.KEYCODE_VOLUME_UP: usage = PanelLink.USAGE_VOLUME_UP; break;
-            case KeyEvent.KEYCODE_VOLUME_DOWN: usage = PanelLink.USAGE_VOLUME_DOWN; break;
+            case KeyEvent.KEYCODE_VOLUME_UP: usage = watch ? PanelLink.USAGE_HOME : PanelLink.USAGE_VOLUME_UP; break;
+            case KeyEvent.KEYCODE_VOLUME_DOWN: usage = watch ? PanelLink.USAGE_POWER : PanelLink.USAGE_VOLUME_DOWN; break;
             default: return super.dispatchKeyEvent(e);
         }
         if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
@@ -235,23 +258,119 @@ public final class MainActivity extends Activity {
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             Kernel.State state = Kernel.boot(app);
-            homeReady.start();  // after the boot: a new one has removed what the last said
+            if (homeReady != null) homeReady.start();  // after the boot: a new one has removed what the last said
             if (state == Kernel.State.FAILED)
-                panel.setStatus(app.getString(R.string.status_failed), app.getString(R.string.status_failed_detail));
-            else if (first)
+                panel.setStatus(Device.current(app).words(app.getString(R.string.status_failed)).toString(),
+                        app.getString(R.string.status_failed_detail));
+            else if (first) {
+                panel.clearFailure();  // a first boot on its way is not the failure the last one left
                 panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
+            }
+            else if (Kernel.started())
+                panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
+            if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         }, "boot").start();
         link.start();
         sound = new AudioLink();
         sound.start();
+        try { camera = new CameraLink(this); }
+        catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
+        volume = new VolumeLink(new java.io.File(getFilesDir(), "volume.sock").getPath(), this::onGuestVolume);
+        volume.start();
+        audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
+        volumeHandler.postDelayed(volumePoll, 1000);
+    }
+
+    /**
+     * A boot that ends after it started: ikernel is up, then its first process, launchd, exits
+     * (a guest process trapped, a daemon crash-looped until the system gave up) and the panel
+     * never answers. The panel used to keep the boot screen, and the reason stayed in
+     * files/ikernel.log, where only adb found it. This watches the system this app process
+     * started for five minutes and, when it ends, says so with the log's last word on it
+     * (Kernel.why: the guest process and its signal, launchd's status).
+     */
+    private void watchBoot(android.content.Context app) {
+        final int boot = Kernel.generation();  // this boot's: another one's end is not this one's
+        // A watcher of an earlier boot may still be alive (its report is dropped by Kernel.report):
+        // that is not a reason to leave this boot unwatched.
+        if (bootWatch != null && bootWatch.isAlive() && bootWatched == boot) return;
+        bootWatched = boot;
+        bootWatch = new Thread(() -> {
+            for (int i = 0; i < 150; i++) {
+                android.os.SystemClock.sleep(2000);
+                if (!Kernel.ended()) continue;
+                String why = Kernel.why(app);
+                Kernel.report(boot, () -> panel.showFailure(  // unless a later boot took over
+                        Device.current(app).words(app.getString(R.string.status_failed)).toString(),
+                        why != null ? why : app.getString(R.string.status_failed_detail)));
+                return;
+            }
+        }, "boot-watch");
+        bootWatch.start();
+    }
+
+    private final android.os.Handler volumeHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    /** The phone's own volume, to iOS: only a change, and not while iOS's is landing. */
+    private final Runnable volumePoll = new Runnable() {
+        @Override
+        public void run() {
+            float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
+            boolean landing = android.os.SystemClock.uptimeMillis() - guestAt < 1500;
+            if (!landing && (sentVolume < 0 || Math.abs(v - sentVolume) > 0.5f / maxVolume)) {
+                sentVolume = v;
+                VolumeLink l = volume;
+                if (l != null) l.set(v);
+            }
+            volumeHandler.postDelayed(this, 1000);
+        }
+    };
+
+    /** An output came or went: its step can be Android's own, so iOS's is applied again. */
+    private final android.media.AudioDeviceCallback deviceCallback = new android.media.AudioDeviceCallback() {
+        @Override public void onAudioDevicesAdded(android.media.AudioDeviceInfo[] added) { applyGuestVolume(); }
+        @Override public void onAudioDevicesRemoved(android.media.AudioDeviceInfo[] removed) { applyGuestVolume(); }
+    };
+
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == CameraLink.REQUEST && camera != null)
+            camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
+    }
+
+    /**
+     * iOS's volume: the phone's media volume follows it, so the sound heard is the volume the
+     * iOS HUD shows (the keys are iOS's, and its HUD is the one that appears).
+     */
+    private void onGuestVolume(float v) {
+        guestVolume = v;
+        guestAt = android.os.SystemClock.uptimeMillis();
+        sentVolume = v;  // what the phone has now came from iOS
+        applyGuestVolume();
+    }
+
+    /** iOS's volume on the media stream; applied again as the output changes (a route, a
+     *  device of its own volume), which Android does without telling this app. */
+    private void applyGuestVolume() {
+        float v = guestVolume;
+        if (v < 0) return;
+        int step = Math.round(v * maxVolume);
+        if (step < 0) step = 0;
+        if (step > maxVolume) step = maxVolume;
+        if (audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) != step)
+            audio.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, step, 0);
     }
 
     @Override
     protected void onStop() {
+        if (camera != null) { camera.close(); camera = null; }
+        volumeHandler.removeCallbacks(volumePoll);
+        audio.unregisterAudioDeviceCallback(deviceCallback);
+        if (volume != null) volume.stop();
         sound.stop();
         link.stop();
-        homeReady.stop();
-        link = new PanelLink(panel);
+        if (homeReady != null) homeReady.stop();
+        link = new PanelLink(panel, this);
         panel.setLink(link);
         super.onStop();
     }

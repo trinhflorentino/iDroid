@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include "battery.h"
 #include "gpu.h"
@@ -23,6 +24,7 @@
 #include "ipc.h"
 #include "shm.h"
 #include "proc.h"
+#include "iokit.h"
 #include "iosurface.h"
 #include "memobj.h"
 #include "vm.h"
@@ -142,6 +144,14 @@ int main(int argc, char** argv) {
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
   {
+    // The volume link's socket, beside the root (the app's files directory): a filesystem
+    // socket there is this app's alone, its directory being 0700.
+    std::string d(root);
+    size_t slash = d.find_last_of('/');
+    if (slash != std::string::npos) d.resize(slash);
+    hostlink::g_volume_socket = strdup((d + "/volume.sock").c_str());
+  }
+  {
     // A boot starts with no POSIX shared memory objects.
     const char* cmd = path::shm_dir();
     if (DIR* d = opendir(cmd)) {
@@ -156,6 +166,7 @@ int main(int argc, char** argv) {
   }
   shm::init();
   battery::init();  // before the first fork: every guest process reads the same report
+  iokit::init();
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
     logf("ikernel: battery link: no initial reading");
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1

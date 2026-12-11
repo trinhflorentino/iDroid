@@ -129,11 +129,11 @@ public final class DownloadService extends Service {
             if (i.rate > 0)
                 text += " · " + getString(R.string.time_left, Setup.duration(this, (long) ((FirmwareInstall.total() - i.done) / i.rate)));
         } else {
-            permille = (int) (s.done * 1000 / FirmwareDownload.TOTAL);
-            text = getString(R.string.firmware_progress, Setup.bytes(s.done), Setup.bytes(FirmwareDownload.TOTAL));
+            permille = (int) (s.done * 1000 / FirmwareDownload.total(this));
+            text = getString(R.string.firmware_progress, Setup.bytes(s.done), Setup.bytes(FirmwareDownload.total(this)));
             if (s.phase == FirmwareDownload.Phase.DOWNLOADING && s.speed > 0)
                 text += " · " + getString(R.string.firmware_speed, Setup.bytes((long) s.speed),
-                        Setup.duration(this, (long) ((FirmwareDownload.TOTAL - s.done) / s.speed)));
+                        Setup.duration(this, (long) ((FirmwareDownload.total(this) - s.done) / s.speed)));
         }
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, SetupActivity.class)
                         .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP),
@@ -142,7 +142,7 @@ public final class DownloadService extends Service {
                 new Intent(this, DownloadService.class).setAction(PAUSE), PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder b = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
-                .setContentTitle(getString(install ? R.string.notification_title_install : R.string.notification_title))
+                .setContentTitle(Device.current(this).words(getString(install ? R.string.notification_title_install : R.string.notification_title)))
                 .setContentText(text)
                 .setProgress(1000, permille, false)
                 .setOngoing(true)

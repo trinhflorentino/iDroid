@@ -582,6 +582,58 @@ int main(void) {
     bad += !ok;
   }
 
+  // 14. pipe2(2) and dup3(2) (Darwin 27 syscalls 148 and 149): flag translation,
+  //     register-return pipe2 ABI, and EINVAL validation.
+  {
+    int ok = 1;
+    int pfd[2] = {-1, -1};
+    if (pipe2(pfd, O_CLOEXEC | O_NONBLOCK) != 0 || pfd[0] < 0 || pfd[1] < 0) {
+      ok = 0;
+    } else {
+      if (!(fcntl(pfd[0], F_GETFD) & FD_CLOEXEC) || !(fcntl(pfd[1], F_GETFD) & FD_CLOEXEC)) ok = 0;
+      if (!(fcntl(pfd[0], F_GETFL) & O_NONBLOCK) || !(fcntl(pfd[1], F_GETFL) & O_NONBLOCK)) ok = 0;
+      char b = 0;
+      errno = 0;
+      if (read(pfd[0], &b, 1) != -1 || errno != EAGAIN) ok = 0;
+      if (write(pfd[1], "Z", 1) != 1 || read(pfd[0], &b, 1) != 1 || b != 'Z') ok = 0;
+      close(pfd[0]);
+      close(pfd[1]);
+    }
+    int p0[2] = {-1, -1};
+    if (pipe2(p0, 0) != 0 || (fcntl(p0[0], F_GETFD) & FD_CLOEXEC) || (fcntl(p0[0], F_GETFL) & O_NONBLOCK)) ok = 0;
+    if (p0[0] >= 0) close(p0[0]);
+    if (p0[1] >= 0) close(p0[1]);
+
+    int pf[2] = {-1, -1};
+    if (pipe2(pf, O_CLOFORK) != 0) ok = 0;
+    if (pf[0] >= 0) close(pf[0]);
+    if (pf[1] >= 0) close(pf[1]);
+
+    int pbad[2] = {-1, -1};
+    errno = 0;
+    if (pipe2(pbad, 0x1234) != -1 || errno != EINVAL) ok = 0;
+
+    int dp[2] = {-1, -1};
+    if (pipe2(dp, 0) == 0) {
+      errno = 0;
+      if (dup3(dp[0], dp[0], 0) != -1 || errno != EINVAL) ok = 0;
+      errno = 0;
+      if (dup3(dp[0], dp[1] + 10, O_NONBLOCK) != -1 || errno != EINVAL) ok = 0;
+      int dst = dp[1] + 10;
+      if (dup3(dp[0], dst, O_CLOEXEC) != dst || !(fcntl(dst, F_GETFD) & FD_CLOEXEC)) ok = 0;
+      char c = 0;
+      if (write(dp[1], "Q", 1) != 1 || read(dst, &c, 1) != 1 || c != 'Q') ok = 0;
+      if (dup3(dp[0], dst, 0) != dst || (fcntl(dst, F_GETFD) & FD_CLOEXEC)) ok = 0;
+      close(dst);
+      close(dp[0]);
+      close(dp[1]);
+    } else {
+      ok = 0;
+    }
+    printf("pipe2+dup3: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
   printf(bad ? "FAILED\n" : "done\n");
   return bad ? 1 : 0;
 }

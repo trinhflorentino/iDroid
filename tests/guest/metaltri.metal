@@ -50,6 +50,17 @@ fragment float4 fetch_fragment(Vertex in [[stage_in]], float4 was [[color(0)]]) 
   return float4(was.r + 0.25, was.g, was.b, 1.0);
 }
 
+// A translucent rounded card over the fetched colour, including pixels outside the
+// rounded boundary that must preserve the attachment rather than turn black.
+fragment float4 fetch_rounded(Vertex in [[stage_in]], float4 was [[color(0)]],
+                              constant float4& rect [[buffer(1)]]) {
+  float radius = min(rect.z, rect.w) * 0.25;
+  float2 q = abs(in.position.xy - (rect.xy + rect.zw * 0.5)) - (rect.zw * 0.5 - radius);
+  float distance = length(max(q, float2(0))) + min(max(q.x, q.y), 0.0) - radius;
+  float alpha = clamp(0.5 - distance, 0.0, 1.0) * 0.5;
+  return float4(float3(0.25, 0.5, 0.75) * alpha, alpha) + was * (1.0 - alpha);
+}
+
 // metalfetch's three attachments, as Core Animation's passes have them: the one that is stored
 // and two of its own formats the pass neither loads nor stores (Memoryless on a device that
 // keeps them in the tile). `seed_three` writes all three from a buffer, `carry_three` reads all

@@ -2407,7 +2407,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
       rq.kobj_data = kdata;
       if (!mig::parse(rq)) return MACH_SEND_INVALID_DATA;
-      uint8_t reply[4096];
+      uint8_t reply[4096 + 512];  // an io_connect_method reply carries up to 4096 bytes inband
       uint32_t rsize = 0;
       uint64_t reply_notifier = 0;
       mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);

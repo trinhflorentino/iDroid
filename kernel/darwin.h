@@ -29,7 +29,7 @@ enum : int {
   O_APPEND_ = 0x8, O_SHLOCK_ = 0x10, O_EXLOCK_ = 0x20, O_ASYNC_ = 0x40, O_NOFOLLOW_ = 0x100,
   O_CREAT_ = 0x200, O_TRUNC_ = 0x400, O_EXCL_ = 0x800, O_EVTONLY_ = 0x8000,
   O_NOCTTY_ = 0x20000, O_DIRECTORY_ = 0x100000, O_SYMLINK_ = 0x200000, O_DSYNC_ = 0x400000,
-  O_CLOEXEC_ = 0x1000000, O_NOFOLLOW_ANY_ = 0x20000000,
+  O_CLOEXEC_ = 0x1000000, O_CLOFORK_ = 0x8000000, O_NOFOLLOW_ANY_ = 0x20000000,
 };
 int open_flags_to_linux(int darwin_flags);
 
@@ -80,7 +80,9 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow = t
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow = true,
                       bool need_owner = true, bool need_mode = true);
 // Guest file owner (kept in an xattr; the host's is the App's). A new file is its creator's.
-void set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow = true, bool is_new = false);
+// Returns 0 or a Darwin errno when the owner could not be recorded (a symbolic link's
+// cannot: Linux gives a link no user xattrs, and answers EPERM).
+int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow = true, bool is_new = false);
 // BSD file flags (chflags/fchflags, e.g. UF_DATAVAULT), persisted in user.idroid.flags.
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow = true);
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true);

@@ -8,6 +8,7 @@
 //   0               indirect BSD syscall, number in x0, arguments from x1
 //   positive        BSD syscall; on error PSTATE.C is set and x0 = errno
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <ucontext.h>
 
@@ -33,6 +34,11 @@ struct Sys {
 
 void dispatch(ucontext_t* uc);
 [[noreturn]] void guest_crashed(int sig);
+
+// The guest's memory as XNU's copyin/copyout reach it (bsd_sysctl.cpp): false where the
+// bytes are not the guest's or not mapped, which is EFAULT for the caller.
+bool copy_in(void* dst, uint64_t src, size_t n);
+bool copy_out(uint64_t dst, const void* src, size_t n);
 
 // Implemented per family.
 Sys bsd(Ctx& c, int num, const uint64_t* a);

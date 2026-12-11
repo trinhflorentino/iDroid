@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "identity.h"
 #include "iokit.h"
 
 #include <sys/mman.h>
@@ -10,6 +11,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -27,6 +29,7 @@
 #include "ipc.h"
 #include "log.h"
 #include "path.h"
+#include "shm.h"
 #include "signals.h"
 #include "vm.h"
 
@@ -60,8 +63,10 @@ constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xe00002bd);
 constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002db);
 constexpr uint32_t kWrappedKeyMagic = 0x574b4449;  // 'IDKW': AppleKeyStore wrapped keys
 
-// The built-in panel the framebuffer service reports (iPhone14,7).
-constexpr uint32_t kPanelWidth = 1170, kPanelHeight = 2532, kPanelPpi = 460;
+// The built-in panel the framebuffer service reports: the root's device's (identity.h).
+#define kPanelWidth (identity::get().panel_width)
+#define kPanelHeight (identity::get().panel_height)
+#define kPanelPpi (identity::get().panel_ppi)
 bool g_panel_on = true;  // as iBoot leaves it, showing the logo
 
 // ---- values (OSObject trees) ---------------------------------------------------------------
@@ -810,8 +815,20 @@ std::vector<Iterator> g_iters;
 struct Connection {
   int node;
   uint32_t type;
+  uint32_t* fast_path = nullptr;  // a FastPath client's mapping: u32 size, then the latest event
 };
 std::vector<Connection> g_conns;
+
+// The client of IOHIDLib's FastPath (locationd's device motion): reads the latest event
+// through a mapping of its own instead of the queue.
+constexpr uint32_t kHidFastPathClientType = 2;
+constexpr uint64_t kFastPathBytes = 0x10000;
+
+void release_fast_path(Connection& c) {
+  if (!c.fast_path) return;
+  vm::deallocate(reinterpret_cast<uint64_t>(c.fast_path), kFastPathBytes);
+  c.fast_path = nullptr;
+}
 
 uint32_t object_port(int node) {
   if (node < 0) return 0;
@@ -1181,12 +1198,21 @@ constexpr uint32_t kHidQueueBytes = 0x10000;                // the whole mapping
 // the queue an IODataQueueAppendix (u32 version, mach_msg_header_t) the client ignores.
 constexpr uint32_t kHidQueueSize = kHidQueueBytes - 12 - 28;
 constexpr uint32_t kUsagePageConsumer = 0x0C, kUsagePageDigitizer = 0x0D;
+constexpr uint32_t kUsageConsumerControl = 0x01, kUsageTouchScreen = 0x04;
+// The motion sensors, as the DeviceTree describes them (device-usage-page and device-usage
+// of accel, gyro and compass under the AOP): Apple's vendor page. Device motion and which
+// way up the phone is held, which the AOP works out itself, as locationd looks them up:
+// Apple's motion page, and the sensor page's device orientation.
+constexpr uint32_t kUsagePageAppleVendor = 0xFF00, kUsagePageAppleVendorMotion = 0xFF0C, kUsagePageSensor = 0x20;
+constexpr uint32_t kUsageAccel = 0x03, kUsageGyro = 0x09, kUsageCompass = 0x0A;
+constexpr uint32_t kUsageDeviceMotion = 0x05, kUsageDeviceOrientation = 0x8A;
 
 struct HidService {
   int node = -1;
-  uint32_t usage_page = 0;       // PrimaryUsagePage: which of the host's events it reports
+  uint32_t usage_page = 0, usage = 0;  // PrimaryUsagePage, PrimaryUsage: which of the host's events it reports
   uint32_t* queue = nullptr;     // mapped in the guest (this process is its only client)
   uint32_t notify_port = 0;      // the client's receive right, by name
+  uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
@@ -1199,13 +1225,14 @@ HidService* hid_service(int node) {
   HidService h;
   h.node = node;
   if (const Value* v = g_nodes[node].props.get("PrimaryUsagePage")) h.usage_page = static_cast<uint32_t>(v->num);
+  if (const Value* v = g_nodes[node].props.get("PrimaryUsage")) h.usage = static_cast<uint32_t>(v->num);
   g_hid.push_back(h);
   return &g_hid.back();
 }
 
-HidService* hid_service_for_page(uint32_t page) {
+HidService* hid_service_for(uint32_t page, uint32_t usage) {
   for (auto& h : g_hid)
-    if (h.usage_page == page) return &h;
+    if (h.usage_page == page && h.usage == usage) return &h;
   return nullptr;
 }
 
@@ -1216,11 +1243,17 @@ uint64_t mach_time_now() {
   return t + off;
 }
 
+uint64_t now_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
 // The mach time of a moment of the host's monotonic clock, for an input event that says
-// when it happened (0, or a time that cannot be one: now). Never before the one given
-// last: an event queue's times do not go back. Lock held.
-uint64_t g_input_time = 0;
-uint64_t mach_time_of(uint64_t host_ns) {
+// when it happened (0, or a time that cannot be one: now). Never before floor, the one
+// given last to the same queue, which it becomes: a queue's times do not go back, while
+// each sensor's are its own. Lock held.
+uint64_t mach_time_of(uint64_t& floor, uint64_t host_ns) {
   uint64_t at = mach_time_now();
   if (host_ns) {
     struct timespec ts;
@@ -1231,8 +1264,8 @@ uint64_t mach_time_of(uint64_t host_ns) {
     // An app that was held up hands on what it has late: a quarter of a second is believed.
     if (host_ns <= now_ns && now_ns - host_ns < 250000000ull) at -= (now_ns - host_ns) * rate / 1000000000ull;
   }
-  if (at < g_input_time) at = g_input_time;
-  g_input_time = at;
+  if (at < floor) at = floor;
+  floor = at;
   return at;
 }
 
@@ -1261,9 +1294,11 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
   moves = 0;
 }
 
-// IOSharedDataQueue::enqueue. Lock held.
+// IOSharedDataQueue::enqueue. Lock held. Nothing before the client has given its port: the
+// reader is only told when the queue goes from empty to not, so an event queued before then
+// would leave every later one unread.
 void hid_enqueue(HidService& d, const void* data, uint32_t size) {
-  if (!d.queue) return;
+  if (!d.queue || !d.notify_port) return;
   uint32_t head = __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE);
   uint32_t tail = __atomic_load_n(&d.queue[2], __ATOMIC_ACQUIRE);
   uint8_t* entries = reinterpret_cast<uint8_t*>(d.queue + 3);
@@ -1289,7 +1324,7 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
     return;
   }
   __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
-  if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE) && d.notify_port) {
+  if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE)) {
     // Data available: an empty message to the notification port.
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
     ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
@@ -1339,7 +1374,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   // A contact that begins at the rim of the sensor is a finger coming in over the edge
   // of the glass; the sensor says so, and edge swipes (Home, Control Center, back) are
   // only recognized for touches that began that way. 2 mm of the panel count as the rim.
-  constexpr float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
+  const float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
   // The sensor keeps saying so for every report of that contact, to its lift: UIKit's edge pan
   // recognizers read the flag from each sample, and one that needs some travel before it
   // begins (the Home gesture from the bottom edge) fails on moves without it.
@@ -1356,7 +1391,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   Element q[6] = {};
   HidEventHeader head{};
   const uint64_t arrived = mach_time_now();
-  head.timestamp = mach_time_of(time_ns);
+  head.timestamp = mach_time_of(d.input_time, time_ns);
   if (phase == 1 && log_on(Log::kFrames)) touches_note(arrived, head.timestamp);
   head.sender = g_nodes[d.node].id;
   head.options = kHidOptAbsolute | (any ? kOptRange | kOptTouch : 0);
@@ -1405,7 +1440,7 @@ void key_from_host(HidService& d, uint32_t usage_page, uint32_t usage, bool down
     HidEventHeader h;
     HidKeyboardEventData e;
   } __attribute__((packed)) q{};
-  q.h.timestamp = mach_time_of(0);
+  q.h.timestamp = mach_time_of(d.input_time, 0);
   q.h.sender = g_nodes[d.node].id;
   q.h.options = kHidOptAbsolute;
   q.h.event_count = 1;
@@ -1419,10 +1454,220 @@ void key_from_host(HidService& d, uint32_t usage_page, uint32_t usage, bool down
   hid_enqueue(d, &q, sizeof q);
 }
 
+// A wheel's turn is a scroll event along y (a watch's Digital Crown: UIKit makes its wheel
+// event of one). The event's data is an axis event's: the three axes as 16.16 fixed point,
+// as IOHIDEventCreateScrollEvent of this firmware stores them.
+struct HidScrollEventData {  // IOHIDScrollEventData, 28 bytes
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  int32_t x, y, z;
+};
+static_assert(sizeof(HidScrollEventData) == 28);
+
+void wheel_from_host(HidService& d, float turn) {
+  if (!(turn > -4096.f && turn < 4096.f)) return;
+  struct {
+    HidEventHeader h;
+    HidScrollEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(d.input_time, 0);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 6;  // scroll
+  q.e.y = static_cast<int32_t>(turn * 65536.f);
+  hid_enqueue(d, &q, sizeof q);
+}
+
+struct HidMotionEventData {  // IOHIDMotionEventData, 40 bytes (tests/guest/hidmotion.c)
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  int32_t x, y, z;  // 16.16
+  uint32_t motion_type, motion_subtype, sequence;
+};
+static_assert(sizeof(HidMotionEventData) == 40);
+
+// A sample of a motion sensor: type 13 accelerometer (g), 20 gyro (degrees a second: CoreMotion
+// gives its clients radians), 21 compass (µT); x, y, z on the device's axes as iOS has them.
+void motion_from_host(HidService& d, uint32_t type, double x, double y, double z, uint64_t time_ns) {
+  static uint32_t sequence;
+  struct {
+    HidEventHeader h;
+    HidMotionEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = type;
+  auto fixed = [](double v) { return static_cast<int32_t>(v * 65536.0); };
+  q.e.x = fixed(x);
+  q.e.y = fixed(y);
+  q.e.z = fixed(z);
+  q.e.sequence = ++sequence;
+  hid_enqueue(d, &q, sizeof q);
+}
+
+struct HidOrientationEventData {  // IOHIDOrientationEventData, 36 bytes (tests/guest/hidmotion.c)
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint32_t usage, unused[3];  // orientation_type 1: the device orientation, as a usage
+  uint32_t orientation_type;
+};
+static_assert(sizeof(HidOrientationEventData) == 36);
+
+// Which way up the phone is held, as UIDeviceOrientation numbers it (1 portrait .. 6 face
+// down): locationd takes usage 100 + it. The AOP's time of the sample comes in a child, a
+// vendor-defined event (Apple's page 0xFF15, usage 2, a u64): locationd skips an orientation
+// whose time is not after the last one's. Each event of a queue entry has its own header.
+void orientation_from_host(HidService& d, uint32_t orientation, uint64_t time_ns) {
+  if (orientation < 1 || orientation > 6) return;
+  struct {
+    HidEventHeader h;
+    HidOrientationEventData e;
+    HidEventHeader child_h;
+    uint32_t size, type, options;
+    uint8_t depth, reserved[3];
+    uint16_t usage_page, usage;
+    uint32_t version, length;
+    uint64_t time;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.event_count = 2;
+  q.e.size = sizeof q.e;
+  q.e.type = 10;  // kIOHIDEventTypeOrientation
+  q.e.usage = 100 + orientation;
+  q.e.orientation_type = 1;
+  q.child_h = q.h;
+  q.child_h.event_count = 1;
+  q.size = sizeof q - offsetof(decltype(q), size);
+  q.type = 1;  // kIOHIDEventTypeVendorDefined
+  q.depth = 1;
+  q.usage_page = 0xFF15;
+  q.usage = 2;
+  q.length = sizeof q.time;
+  q.time = q.h.timestamp;
+  hid_enqueue(d, &q, sizeof q);
+}
+
+// Device motion as the AOP reports it: CoreMotion's report, version 3, in a vendor-defined
+// event of the motion page.
+struct DeviceMotionReport {
+  uint8_t version, status_low, status_high, reserved[9];
+  float attitude[4];  // quaternion x, y, z, w
+  float rotation_rate[3], user_acceleration[3];
+  uint8_t trailer[8];
+};
+static_assert(sizeof(DeviceMotionReport) == 60);
+
+struct HidDeviceMotionEvent {
+  HidEventHeader h;
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint16_t usage_page, usage;
+  uint32_t version, length;
+  DeviceMotionReport report;
+} __attribute__((packed));
+static_assert(sizeof(HidDeviceMotionEvent) == 116);
+
+// The latest device motion, for the FastPath clients of every process (shared memory, made
+// before the first fork). time_ns: when, on the host's monotonic clock.
+struct LatestMotion {
+  shm::Lock lock;
+  uint64_t time_ns;
+  HidDeviceMotionEvent event;
+};
+LatestMotion* g_latest_motion;
+
+void device_motion_from_host(int node, const float* m, uint64_t time_ns) {
+  static uint64_t floor;  // its queue's, and the FastPath clients': one service reports device motion
+  HidDeviceMotionEvent e{};
+  e.h = {mach_time_of(floor, time_ns), g_nodes[node].id, 1, 0, 1};
+  e.size = sizeof e - sizeof e.h;
+  e.type = 1;  // kIOHIDEventTypeVendorDefined
+  e.options = 1;
+  e.usage_page = kUsagePageAppleVendorMotion;
+  e.usage = kUsageDeviceMotion;
+  e.length = sizeof e.report;
+  e.report.version = 3;
+  e.report.status_high = 1;  // the attitude is known
+  memcpy(e.report.attitude, m, 16);
+  memcpy(e.report.rotation_rate, m + 4, 12);
+  memcpy(e.report.user_acceleration, m + 7, 12);
+  {
+    shm::Hold hold(g_latest_motion->lock);
+    g_latest_motion->time_ns = time_ns ? time_ns : now_ns();
+    g_latest_motion->event = e;
+  }
+  for (auto& h : g_hid)
+    if (h.node == node) hid_enqueue(h, &e, sizeof e);
+}
+
+// The host's motion sensors: their services' usages and the events they report.
+struct MotionSensor {
+  hostlink::Sensor sensor;
+  uint32_t page, usage, event_type;
+};
+constexpr MotionSensor kMotionSensors[] = {
+    {hostlink::kAccelerometer, kUsagePageAppleVendor, kUsageAccel, 13},
+    {hostlink::kGyro, kUsagePageAppleVendor, kUsageGyro, 20},
+    {hostlink::kMagnetometer, kUsagePageAppleVendor, kUsageCompass, 21},
+    {hostlink::kDeviceMotion, kUsagePageAppleVendorMotion, kUsageDeviceMotion, 1},
+    {hostlink::kOrientation, kUsagePageSensor, kUsageDeviceOrientation, 10}};
+
+const MotionSensor* motion_sensor_of(uint32_t page, uint32_t usage) {
+  for (const auto& m : kMotionSensors)
+    if (m.page == page && m.usage == usage) return &m;
+  return nullptr;
+}
+
+// The registry's HID service of a usage pair, or -1.
+int hid_node_of(uint32_t page, uint32_t usage) {
+  for (size_t n = 0; n < g_nodes.size(); ++n) {
+    const Value* p = g_nodes[n].props.get("PrimaryUsagePage");
+    const Value* u = g_nodes[n].props.get("PrimaryUsage");
+    if (p && u && p->num == page && u->num == usage && conforms(g_nodes[n], "IOHIDEventService"))
+      return static_cast<int>(n);
+  }
+  return -1;
+}
+
+const MotionSensor* motion_sensor_of(int node) {
+  const Value* page = g_nodes[node].props.get("PrimaryUsagePage");
+  const Value* usage = g_nodes[node].props.get("PrimaryUsage");
+  if (!page || !usage) return nullptr;
+  return motion_sensor_of(static_cast<uint32_t>(page->num), static_cast<uint32_t>(usage->num));
+}
+
+// Properties the HID event system sets on a service (io_registry_entry_set_properties or
+// io_connect_set_properties: one OOL descriptor, serialized properties). On a motion sensor
+// its ReportInterval, in microseconds, is how often its clients want samples, together (the
+// most often any of them does), and 0 when none wants any: the host's sensor is turned on
+// and off by it.
+void motion_properties(int node, const Request& rq) {
+  uint32_t count = 0;
+  if (rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) memcpy(&count, rq.body, 4);
+  if (!count || rq.size < 24 + 4 + 16 || rq.body[4 + 11] != 1 /*MACH_MSG_OOL_DESCRIPTOR*/) return;
+  uint64_t addr;
+  uint32_t size;
+  memcpy(&addr, rq.body + 4, 8);
+  memcpy(&size, rq.body + 4 + 12, 4);
+  Value v;
+  if (!vm::range_in_guest(addr, size) || !parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v))
+    return;
+  const Value* interval = v.get("ReportInterval");
+  if (!interval || interval->t != Value::kNumber) return;
+  const MotionSensor* m = motion_sensor_of(node);
+  if (!m) return;
+  ILOG(kMissing, "motion sensor %d: every %llu us", m->sensor, (unsigned long long)interval->num);
+  hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->num));
+}
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {
-    HidService* d = hid_service_for_page(kUsagePageDigitizer);
+    HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
     if (!d) return;
     if (in.kind == hostlink::Input::kDisconnected) {
       for (uint32_t i = 0; i < 5; ++i) {
@@ -1440,7 +1685,24 @@ void input_from_host(const hostlink::Input& in) {
     } else if (f.source != in.source) return;
     touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
   } else if (in.kind == hostlink::Input::kKey) {
-    if (HidService* d = hid_service_for_page(kUsagePageConsumer)) key_from_host(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
+    if (HidService* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl)) key_from_host(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
+  } else if (in.kind == hostlink::Input::kWheel) {
+    if (HidService* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl)) wheel_from_host(*d, in.y);
+  } else if (in.kind == hostlink::Input::kSensor) {
+    for (const auto& m : kMotionSensors) {
+      if (m.sensor != static_cast<int>(in.a)) continue;
+      HidService* d = hid_service_for(m.page, m.usage);
+      if (!d) return;
+      if (m.sensor == hostlink::kOrientation) {
+        orientation_from_host(*d, static_cast<uint32_t>(in.x), in.time_ns);
+        return;
+      }
+      const double k = m.sensor == hostlink::kGyro ? 180 / M_PI : 1;
+      motion_from_host(*d, m.event_type, in.x * k, in.y * k, in.z * k, in.time_ns);
+    }
+  } else if (in.kind == hostlink::Input::kDeviceMotion) {
+    static const int node = hid_node_of(kUsagePageAppleVendorMotion, kUsageDeviceMotion);
+    if (node >= 0) device_motion_from_host(node, in.motion, in.time_ns);
   }
 }
 
@@ -1794,6 +2056,22 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2863: {  // io_connect_map_memory_into_task(memory_type, task, address, size, flags)
+      if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
+          g_conns[rq.kobj_data].type == kHidFastPathClientType) {
+        Connection& c = g_conns[rq.kobj_data];
+        if (rd.u32() != 0) { out.ret = kIOReturnUnsupported; return true; }
+        if (!c.fast_path) {
+          uint64_t addr = 0;
+          if (vm::map_anon(&addr, kFastPathBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
+            out.ret = kIOReturnNoMemory;
+            return true;
+          }
+          c.fast_path = reinterpret_cast<uint32_t*>(addr);
+        }
+        out.u64(reinterpret_cast<uint64_t>(c.fast_path));
+        out.u64(kFastPathBytes);
+        return true;
+      }
       if (kind != Kobj::kIoConnect || rq.kobj_data >= g_conns.size() ||
           !conforms(g_nodes[g_conns[rq.kobj_data].node], "IOHIDEventService") || rd.u32() != 0) {
         out.ret = kIOReturnUnsupported;
@@ -1816,6 +2094,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2864:  // io_connect_unmap_memory_from_task: the queue stays (one client, one mapping)
+      if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) release_fast_path(g_conns[rq.kobj_data]);
       return true;
     case 2818: case 2867:  // io_connect_set_notification_port(_64)(type, port, reference)
       if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
@@ -1827,10 +2106,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
       // set_properties, connect_set_properties,
       // service_close, wait_quiet(_with_options), acknowledge_notification
-      if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
-          conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass))
-        gpu::close(g_conns[rq.kobj_data].type);
-      if (rq.id == 2828 || rq.id == 2821) out.u32(0);  // result
+      if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) {
+        if (conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass)) gpu::close(g_conns[rq.kobj_data].type);
+        release_fast_path(g_conns[rq.kobj_data]);
+      }
+      if (rq.id == 2828 || rq.id == 2821) {
+        const int n = rq.id == 2828 ? node
+                      : (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) ? g_conns[rq.kobj_data].node
+                                                                                    : -1;
+        if (n >= 0 && conforms(g_nodes[n], "IOHIDEventService")) motion_properties(n, rq);
+        out.u32(0);  // result
+      }
       return true;
     case 2831:  // io_service_get_busy_state
       out.u32(0);
@@ -1857,7 +2143,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (int32_t r = gpu::open(type)) { out.ret = r; return true; }
       }
       g_conns.push_back({node, type});
-      if (conforms(g_nodes[node], "IOHIDEventService")) {
+      if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
+        const MotionSensor* m = motion_sensor_of(node);
+        if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
+      } else if (conforms(g_nodes[node], "IOHIDEventService")) {
         if (type != kHidEventServiceClientType) { out.ret = kIOReturnUnsupported; return true; }
         std::lock_guard<std::mutex> hold(g_hid_lock);
         hid_service(node);
@@ -1958,6 +2247,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         static const uint16_t kRoles[] = {0x1, 0x40, 0x10, 0x8, 0xC0, 0x100, 0x140};
         if (idx >= 7) { out.ret = kIOReturnNotFound; return true; }
         memcpy(obytes.data(), &kRoles[idx], 2);
+      } else if (cn.type == kHidFastPathClientType) {
+        // 0 opens, 1 closes, 2 copies the latest event into the mapping (u32 size, the
+        // event), none when the host's device motion is not on (a quarter of a second old).
+        if (selector > 2) { out.ret = kIOReturnUnsupported; return true; }
+        if (selector == 2 && cn.fast_path) {
+          shm::Hold hold(g_latest_motion->lock);
+          const uint64_t now = now_ns();
+          if (g_latest_motion->time_ns && now - g_latest_motion->time_ns < 250000000ull) {
+            memcpy(cn.fast_path + 1, &g_latest_motion->event, sizeof g_latest_motion->event);
+            __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof g_latest_motion->event), __ATOMIC_RELEASE);
+          } else {
+            __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
+          }
+        }
       } else if (conforms(g_nodes[cn.node], gpu::kServiceClass)) {
         std::vector<uint8_t> so;
         int32_t r = gpu::method(cn.type, selector, scalars, inband, ool_addr && ool_out ? ool_out : inband_out,
@@ -2000,7 +2303,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           inband_out = static_cast<uint32_t>(so.size());
         }
       } else if (cls == "IOMobileFramebufferShim") {
-        // The panel of iPhone14,7: 1170 x 2532 at 460 ppi. Everything else answers
+        // The panel (iPhone14,7's is 1170 x 2532 at 460 ppi). Everything else answers
         // success with zeros.
         if (selector == 8 && scalar_out >= 2) {  // GetDisplaySize
           oscal[0] = kPanelWidth;
@@ -2014,6 +2317,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           g_panel_on = scalars[0] != 0;
           hostlink::power(g_panel_on);
           if (!g_panel_on) swaps_blank();
+        } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
+          // The virtual framebuffer drives the sole built-in panel.
+          oscal[0] = 1;
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
           oscal[0] = g_panel_on;
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
@@ -2128,5 +2434,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   (void)kIOReturnUnsupported;
   (void)kIOReturnNoDevice;
 }
+
+void init() { g_latest_motion = shm::make<LatestMotion>(); }
 
 }  // namespace idroid::iokit

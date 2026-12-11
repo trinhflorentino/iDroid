@@ -30,7 +30,7 @@ same thing as adb's shell user, for development.
 | --- | --- |
 | `gpu/patches/` | this tree's changes to the two upstream sources, each against one commit: `reims-vgpu.patch` (the library's Android port, its Android window, the bundle's iOS changes) and `metal2vulkan.patch` (Adreno workarounds, plus Mali-G68 / Exynos 1380 `!shaderInt64` lowering, GPU-synced `!nullDescriptor` occupancy fallback, and relaxed 512-thread workgroup / optional feature floor). `android-as-linux.py` is the mechanical first step of the port, kept for a move to a newer commit (the patch holds its result) |
 | `gpu/host/` | `gpu-host`, and `vulkan_shim.c`, the Vulkan loader of a host given `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) |
-| `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework |
+| `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework; `watch/`: two constants of Metal that watchOS's does not export, for the watch's bundle (the same objects linked once more and marked as watchOS's, `build/gpu/bundle-watch`, which `build-apk.sh` packs as `assets/gpu-watch`) |
 | `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` is that record of an Adreno 840 (ikernel `--gpu-record FILE` answers the bundle from it with no host: a device object and nothing drawn) |
 | `gpu/tests/` | tests run on the device |
 | `gpu/perf/` | frame rate measurement |
@@ -98,7 +98,9 @@ compiler to run (`xcrun: unable to find utility "metal"`); `RVG_COMMITTED_METALL
 environment takes the metallibs committed in the working copy instead, the path a Linux host always
 takes, whose record is checked against these sources the same way. It is the opt-in and nothing else:
 a Mac whose Xcode has a compiler that runs takes the committed metallibs too when the variable is
-set, and the build says so, because those are the ones it then links.
+set, and the build says so, because those are the ones it then links. The APK workflow sets it:
+with it the build script watches nothing of Xcode's, so the target directory the workflow keeps
+between runs is not built again on each runner.
 
 ## The development boot
 

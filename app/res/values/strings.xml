@@ -69,7 +69,7 @@
     <string name="vendor_hint">On some phones (Xiaomi, Huawei, OPPO, vivo…) also allow iDroid to auto-start and to run in the background in the system\'s app settings.</string>
 
     <string name="firmware_title">iOS firmware</string>
-    <string name="firmware_body">iOS %1$s (%2$s) for %3$s, from Apple\'s servers: %4$s to download, only the parts iDroid uses.</string>
+    <string name="firmware_body">%5$s %1$s (%2$s) for %3$s, from Apple\'s servers: %4$s to download, only the parts iDroid uses.</string>
     <string name="firmware_installed">The firmware is installed.</string>
     <string name="firmware_metered">This is a metered connection (mobile data?). The download is %1$s.</string>
     <string name="firmware_download">Download</string>
@@ -116,6 +116,7 @@
     <string name="ipa_no_payload">%1$s has no app in it (no Payload folder).</string>
     <string name="ipa_no_ios">Set up iOS in iDroid first.</string>
     <string name="ipa_no_space">Not enough storage: %1$s needed, %2$s free.</string>
+    <string name="ipa_phone_only">Apps are installed on the iPhone: switch to it in Settings first.</string>
     <string name="ipa_read_failed">Could not read %1$s.</string>
 
     <string name="local_open">Open local IPSW</string>
@@ -128,6 +129,14 @@
     <string name="settings_title">Settings</string>
     <string name="settings_version">Version %1$s</string>
     <string name="settings_update">Check for updates</string>
+    <string name="settings_device">Device</string>
+    <string name="settings_device_current">running now</string>
+    <string name="settings_device_switch">Switch to %1$s?</string>
+    <string name="settings_device_switch_detail">%1$s is powered off; what is on it stays. A device without firmware yet downloads its own first.</string>
+    <string name="settings_watch_charger">Watch on its charger</string>
+    <string name="settings_watch_charger_on">On: it charges with this phone, and shows Nightstand mode when left alone</string>
+    <string name="settings_watch_charger_off">Off: on the wrist, running on its battery</string>
+    <string name="settings_device_busy">A firmware is being downloaded or installed. Pause it or let it finish first.</string>
     <string name="settings_feedback">Report a problem</string>
     <string name="settings_feedback_detail">On GitHub: a bug report, a question or an idea</string>
     <string name="settings_logs">Share logs</string>

@@ -41,6 +41,8 @@
 //       DRAWS   N: with THREE, each cell's reading draws are N, in place of 1 to 3: with CELLS 1,
 //               N draws over the whole target in one pass, each reading what the one before left,
 //               as Core Animation's compositing pass draws its folders
+//       ROUNDED 1: a translucent rounded card in each cell, preserving the background outside
+//               its curved boundary through framebuffer fetch (one attachment, no overlap/blend).
 // One render pass (cleared, stored), the scissor set for each draw. Then the target is copied
 // to a texture the CPU reads. Prints the pixels that are not what Metal leaves; "done" where
 // none is.
@@ -95,6 +97,8 @@ int main(int argc, char** argv) {
     const int tiles = read0 && argc > 16 ? atoi(argv[16]) : 0;
     // DRAWS: each cell's number of reading draws, in place of 1 to 3.
     const int draws_each = three && argc > 17 ? atoi(argv[17]) : 0;
+    const BOOL rounded = argc > 18 && atoi(argv[18]);
+    if (rounded && (three || overlap || blended)) return fail("ROUNDED takes one attachment, no overlap or blend", nil);
     const BOOL half = format == MTLPixelFormatRGBA16Float;
     if (!half && format != MTLPixelFormatBGRA8Unorm) return fail("formats 115 and 80 only", nil);
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -138,7 +142,7 @@ int main(int argc, char** argv) {
     id<MTLRenderPipelineState> fill = pipeline(three ? @"seed_three" : @"tri_fragment_buffer");
     id<MTLRenderPipelineState> fetch =
         pipeline(three ? (short_pass ? @"carry_three_short" : read0 ? @"carry_three_read0" : @"carry_three")
-                       : @"fetch_fragment");
+                       : rounded ? @"fetch_rounded" : @"fetch_fragment");
     // Writes colour 0 alone, in a pipeline of the pass's three formats.
     id<MTLRenderPipelineState> only0 = mixed ? pipeline(@"tri_fragment_buffer") : nil;
     if (!fill || !fetch || (mixed && !only0)) return 1;
@@ -255,6 +259,10 @@ int main(int argc, char** argv) {
         [re setFragmentBuffer:colours offset:16 * i atIndex:0];
         [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [re setRenderPipelineState:fetch];
+        if (rounded) {
+          const float rect[4] = {(float)r.x, (float)r.y, (float)r.width, (float)r.height};
+          [re setFragmentBytes:rect length:sizeof rect atIndex:1];
+        }
         [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:overlap ? 6 : 3];
       }
       [re endEncoding];
@@ -279,6 +287,17 @@ int main(int argc, char** argv) {
           // Each fetch draw raises red by a quarter: twice where its two triangles overlap.
           const float red = overlap ? 0.75f : 0.5f;
           float want[4] = {inside ? red : 0, inside ? colour[i * 4 + 1] : 0, inside ? colour[i * 4 + 2] : 0, 1};
+          if (rounded && inside) {
+            const float rw = cw - cw / 4, rh = ch - ch / 4;
+            const float radius = fminf(rw, rh) * 0.25f;
+            const float qx = fabsf((float)ix + 0.5f - (cw / 8 + rw * 0.5f)) - (rw * 0.5f - radius);
+            const float qy = fabsf((float)iy + 0.5f - (ch / 8 + rh * 0.5f)) - (rh * 0.5f - radius);
+            const float dx = fmaxf(qx, 0), dy = fmaxf(qy, 0);
+            const float distance = sqrtf(dx * dx + dy * dy) + fminf(fmaxf(qx, qy), 0) - radius;
+            const float alpha = fminf(fmaxf(0.5f - distance, 0), 1) * 0.5f;
+            const float ink[3] = {0.25f, 0.5f, 0.75f};
+            for (int c = 0; c < 3; ++c) want[c] = ink[c] * alpha + colour[i * 4 + c] * (1 - alpha);
+          }
           if (three) {
             want[0] = inside ? draws * 0.125f : 0;
             want[1] = 0;

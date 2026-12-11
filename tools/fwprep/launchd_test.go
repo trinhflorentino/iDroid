@@ -230,7 +230,7 @@ func TestDisableDaemonsPreservesExistingOnFailure(t *testing.T) {
 	}
 	defer os.Chmod(db, 0o755)
 
-	if err := disableDaemons(db); err == nil {
+	if err := disableDaemons(db, false); err == nil {
 		t.Fatal("expected error writing into read-only directory")
 	}
 	after, err := os.ReadFile(path)
@@ -242,5 +242,131 @@ func TestDisableDaemonsPreservesExistingOnFailure(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(db, "disabled.migrated")); !os.IsNotExist(err) {
 		t.Errorf("disabled.migrated created despite failed write: %v", err)
+	}
+}
+
+// A watch's root gets its cache's patches of this version once; a phone's root is left alone,
+// and so is a watch's root that has no cache yet.
+func TestWatchCachePatchesAreRefreshedOnce(t *testing.T) {
+	mk := func(product string, cache bool) string {
+		root := t.TempDir()
+		cs := filepath.Join(root, "System/Library/CoreServices")
+		if err := os.MkdirAll(cs, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		b, err := plist.Marshal(map[string]any{"ProductName": product}, plist.XMLFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cs, "SystemVersion.plist"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if cache {
+			dir := filepath.Join(root, "System/Library/Caches/com.apple.dyld")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// Not a cache's header: patchCache leaves such a file alone.
+			if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), make([]byte, 4096), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return root
+	}
+	stamp := func(root string) string {
+		b, _ := os.ReadFile(filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version"))
+		return string(b)
+	}
+	for _, c := range []struct {
+		product string
+		cache   bool
+		want    string
+	}{
+		{"iPhone OS", true, ""},
+		{"Watch OS", false, ""},
+		{"Watch OS", true, watchCachePatchVersion},
+	} {
+		root := mk(c.product, c.cache)
+		for i := 0; i < 2; i++ {
+			if err := refreshWatchCachePatches(root); err != nil {
+				t.Fatalf("%s cache=%v: %v", c.product, c.cache, err)
+			}
+		}
+		if got := stamp(root); got != c.want {
+			t.Errorf("%s cache=%v: stamp %q, want %q", c.product, c.cache, got, c.want)
+		}
+	}
+}
+
+// What a cache's patches replaced is kept beside it, for the cache it was taken from; a word
+// kept by an earlier run stays, and a cache without a list of its own keeps nothing.
+func TestReplacedWordsAreKeptBesideTheCache(t *testing.T) {
+	dir := t.TempDir()
+	set := func(uuid string, words map[uint64]uint32) {
+		replaced.Lock()
+		replaced.uuid, replaced.words = uuid, words
+		replaced.Unlock()
+	}
+	read := func() string {
+		b, _ := os.ReadFile(filepath.Join(dir, restoreFile))
+		return string(b)
+	}
+	defer set("", map[uint64]uint32{})
+
+	set("", map[uint64]uint32{0x1000: 1})
+	if err := saveReplaced(dir); err != nil || read() != "" {
+		t.Fatalf("a cache without a list of its own: %v, %q", err, read())
+	}
+	set("aa", map[uint64]uint32{0x2000: 0x22, 0x1000: 0x11})
+	if err := saveReplaced(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(), "uuid aa\n1000 00000011\n2000 00000022\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	// A later run that patches one more place, and finds 0x1000 already patched by itself.
+	set("aa", map[uint64]uint32{0x3000: 0x33})
+	if err := saveReplaced(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(), "uuid aa\n1000 00000011\n2000 00000022\n3000 00000033\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	// The same address again: the file's word is the firmware's and stays.
+	set("aa", map[uint64]uint32{0x1000: 0x99})
+	if err := saveReplaced(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(), "uuid aa\n1000 00000011\n2000 00000022\n3000 00000033\n"; got != want {
+		t.Fatalf("the kept word was replaced: %q", got)
+	}
+	// Another cache in the same place: its words alone.
+	set("bb", map[uint64]uint32{0x1000: 0x44})
+	if err := saveReplaced(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(), "uuid bb\n1000 00000044\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// locationd, back on for the phone's motion sensors, stays off on a watch, which has none.
+func TestLocationdIsThePhonesAlone(t *testing.T) {
+	for _, watch := range []bool{false, true} {
+		db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+		if err := disableDaemons(db, watch); err != nil {
+			t.Fatal(err)
+		}
+		var disabled map[string]any
+		raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+			t.Fatal(err)
+		}
+		if _, off := disabled["com.apple.locationd"]; off != watch {
+			t.Errorf("watch %t: locationd disabled %t", watch, off)
+		}
 	}
 }

@@ -113,6 +113,11 @@ Separate a structural design problem from an ordinary implementation defect that
 can be fixed within a sound approach. The latter belongs in stage 3. If this stage
 does not pass, mark code `not_reviewed` with no code findings.
 
+Judge the approach against the requirement established in stage 1, not against a
+complete implementation of everything the touched area could do. A limitation the
+base already has (see "The base is the baseline" below) is not an approach
+objection, and neither is a narrower scope than the reviewer would have chosen.
+
 ## Stage 3: Code
 
 Only after both preceding stages pass, review the **entire** current merge-base
@@ -121,6 +126,8 @@ diff for correctness, security, regressions, data loss, performance, and coverag
 - Report only issues introduced or directly triggered by the PR. Check surrounding
   code and existing handling before flagging one; describe a concrete trigger and
   user-visible consequence, not hypothetical risks.
+- Apply "The base is the baseline" and "Follow-up reviews converge" below before
+  writing any finding.
 - Anchor each finding to a changed line: `RIGHT` for added/modified code, `LEFT`
   for removed code. For a renamed file, use its new path on either side.
 - Severity: `Blocker`, `Major`, `Minor`, or `Nit`. Prefer high-signal findings;
@@ -130,6 +137,71 @@ diff for correctness, security, regressions, data loss, performance, and coverag
 - State testing gaps and observed CI results accurately. CI success is not proof
   that this PR's requirement, approach, or behavior is correct. Do not run PR code.
 - A completed review with no findings is different from a skipped code review.
+
+### The base is the baseline
+
+The PR is measured against the base it targets and the requirement it states, not
+against an ideal implementation or the whole of whatever the code stands in for
+(a kernel, a graphics API, a device, a platform's conventions). Every component
+has gaps of its own; a PR that closes one does not owe the others.
+
+Before reporting a finding, ask: **does the base's own equivalent code already
+behave this way?** Look at the sibling paths (the neighbouring handlers of the same
+kind, the shared helper the PR calls, the same pattern elsewhere in the component).
+If the same objection
+holds against code the PR did not write, it is the base's limitation, inherited
+rather than introduced, and it is **not a finding**:
+
+- A property of a shared mechanism the PR uses as every other caller does (what
+  a common helper, layer or build step guarantees, checks or leaves out).
+- A check, guarantee or kind of handling that the base has nowhere in that
+  component.
+- Fidelity beyond the stated requirement: behaviour the PR neither claims nor
+  needs for its use case, where the PR leaves things no worse than the base.
+
+Such an observation may be mentioned **once**, in `approach.suggestions`, prefixed
+`Out of scope:` and worded as a follow-up for a separate issue. It does not change
+a stage's status, is not a code finding at any severity, and is not repeated in
+later reviews of the same PR.
+
+It **is** a finding when the PR makes things worse than the base: a regression in
+behaviour that worked, a new crash or data loss, a new way to reach an existing
+weakness that the base's callers do not have, a claim in the PR's description or
+tests that its code does not meet, or a non-negotiable rule violated.
+
+A PR that is stricter or more complete than its siblings is not thereby required
+to be complete. Do not treat each improvement as a new surface to audit against
+the full specification: "better than the base, not yet everything" passes.
+
+Severity follows the realistic consequence for iDroid's users, not the distance
+from the ideal: `Blocker`/`Major` need a concrete trigger that ordinary use
+reaches, or a regression from the base. A difference that only a deliberately
+adversarial or precisely timed sequence can observe, in an area where the base
+guarantees nothing comparable, is at most `Minor`.
+
+### Follow-up reviews converge
+
+A review that finds new objections every round never ends. On a follow-up:
+
+- First establish which earlier findings the new commits resolved, and say so.
+- Raise the bar for anything new. A new finding must either be anchored in lines
+  changed since the previously reviewed head, or be a `Blocker`/`Major` with a
+  concrete trigger that the earlier review missed. Do not open a fresh line of
+  objection on code that was already reviewed and has not changed.
+- In `follow_up_context` the head is the same and no line has changed: there a
+  finding may also be one that the changed description, target or review policy
+  made relevant (a promise the description now makes and the code does not keep).
+  Anchor it in the current merge-base diff and say what changed in the context.
+- Do not escalate by position. A defect in the lines of a fix is graded like any
+  other, by its consequence under the severity rule above: one that ordinary use
+  reaches, or that regresses the base, is still `Major`. What a fix does not
+  create is a duty to close the rest of its family: the next case that only an
+  adversarial or precisely timed sequence reaches, or that the baseline test
+  excludes, is a suggestion or at most `Minor`, however many rounds find one.
+- Report everything material in the first review rather than one layer per round.
+- When the remaining objections are all out of scope by the baseline test, the
+  stages pass and the code review has no blocking findings: say what was left for
+  follow-up issues and stop.
 
 ## Classification examples
 
@@ -145,6 +217,15 @@ These illustrate the threshold, not findings to copy into unrelated reviews:
   clarification; do not invent a requirement and continue.
 - A change that commits firmware-derived data, or code copied from XNU, needs an
   approach adjustment before a line-by-line bug review.
+- A PR adds a handler beside existing ones and builds on the helper they all
+  share. What that helper has never guaranteed, and what none of the existing
+  handlers checks either, is the base's: at most one `Out of scope:` suggestion.
+  That the new handler crashes on bad input, reports success without doing the
+  work, or breaks a case that worked before is the PR's own: a finding.
+- A follow-up fixes every finding as suggested. A further case of the same kind
+  that only an unusual sequence reaches is a suggestion, not a reason to hold the
+  PR for another round; a defect the fix itself introduced on an ordinary path is
+  still a finding.
 
 ## Output contract
 

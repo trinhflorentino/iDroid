@@ -31,16 +31,16 @@ final class FirmwareInstall {
     /**
      * The steps fwprep reports, with their weight in the whole (bytes it writes, or the
      * like): the System volume and the cryptex are what take the time. The two sizes are
-     * this firmware's (FirmwareDownload's build).
+     * the firmware's (Device.installWeights).
      */
     private static final String[] STEPS = {"system", "cryptex", "cache", "registry", "data"};
-    private static final long[] WEIGHTS = {14_487_942_246L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L};
-    static final long TOTAL;
-    static long total() { return TOTAL; }
-    static {
+    /** The weights of the install under way, or of the last: the Device's (a watch has no cryptex step). */
+    private static volatile long[] weights = Device.PHONE.installWeights;
+
+    static long total() {
         long t = 0;
-        for (long w : WEIGHTS) t += w;
-        TOTAL = t;
+        for (long w : weights) t += w;
+        return t;
     }
 
     enum Phase { IDLE, RUNNING, DONE, FAILED }
@@ -48,7 +48,7 @@ final class FirmwareInstall {
     static final class Status {
         volatile Phase phase = Phase.IDLE;
         volatile int step = -1;     // index in STEPS
-        volatile long done;         // in TOTAL's units
+        volatile long done;         // in total()'s units
         volatile double rate;       // units a second, smoothed
         volatile String error;
     }
@@ -87,6 +87,8 @@ final class FirmwareInstall {
 
     /** Runs the install to its end; returns whether the root is in place. */
     boolean run() {
+        final Device device = Device.current(context);
+        final long[] WEIGHTS = weights = device.installWeights;
         status.phase = Phase.RUNNING;
         status.step = -1;
         status.done = 0;
@@ -101,7 +103,8 @@ final class FirmwareInstall {
             ProcessBuilder b = new ProcessBuilder(libs + "/libfwprep.so", "install",
                     "-firmware", FirmwareDownload.dir(context).getPath(),
                     "-root", staging.getPath(),
-                    "-ikernel", libs + "/libikernel.so")
+                    "-ikernel", libs + "/libikernel.so",
+                    "-device", device.model)
                     .directory(home)
                     .redirectError(new File(home, "fwprep.log"));
             if (fd != null) {
@@ -168,7 +171,7 @@ final class FirmwareInstall {
             process = null;
             if (socketPath != null) socketPath.delete();
             if (local != null) {
-                new File(FirmwareDownload.dir(context), "DeviceTree.d27ap.im4p.local").delete();
+                new File(FirmwareDownload.dir(context), device.deviceTree() + ".local").delete();
                 if (status.phase != Phase.DONE) deleteTree(staging);
             }
         }

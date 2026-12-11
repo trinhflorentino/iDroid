@@ -334,9 +334,112 @@ func installName(b []byte, cmds [][3]uint64) string {
 	return ""
 }
 
+// The same two patches for the QuartzCore of watchOS 27.2 (24S118, Watch7,1). The words this
+// list replaces are kept beside the cache (restoreFile), and ikernel puts them back at load
+// where the GPU's host runs (kernel/loader.cpp).
+var watchCodePatches = []codePatch{
+	{0x183ACA964, []uint32{0xD503237F}, []uint32{branch(0x183ACA964, 0x183DB7730)}},
+	{0x183E08B14, nil, []uint32{0xD2800000, 0xD65F03C0}},
+	// NanoTimeKit: without a Metal device every face is unavailable (NTKFaceStyleIsAvailable
+	// asks NTKGPUIsEnabled first), and the face gallery's loading is not written for that: a
+	// bundle's default face is nil, an array is made of its options, and ClockFace ends on
+	// the exception, again at each start, a few seconds apart, so the face flickers. The block
+	// that loads one bundle's gallery faces (-[NTKFacesBundleArrayGalleryCollection
+	// loadFaces]'s) returns at once: the gallery is empty where no face could be added
+	// anyway.
+	{0x1C3C03CFC, []uint32{0xD503237F}, []uint32{0xD65F03C0}},
+}
+
+// The patches of the caches that have their own, by the UUID in the main file's header;
+// every other cache gets codePatches, which fail on a cache they were not made for.
+var patchesByCache = map[string][]codePatch{
+	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
+}
+
+// selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
+func selectCodePatches(dir string) {
+	activePatches = codePatches
+	replaced.Lock()
+	replaced.uuid, replaced.words = "", map[uint64]uint32{}
+	replaced.Unlock()
+	f, err := os.Open(filepath.Join(dir, "dyld_shared_cache_arm64e"))
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	uuid := make([]byte, 16)
+	if _, err := f.ReadAt(uuid, 0x58); err != nil {
+		return
+	}
+	if p, ok := patchesByCache[fmt.Sprintf("%x", uuid)]; ok {
+		activePatches = p
+		replaced.Lock()
+		replaced.uuid = fmt.Sprintf("%x", uuid)
+		replaced.words = map[uint64]uint32{}
+		replaced.Unlock()
+	}
+}
+
+// What the patches of a cache with a list of its own replaced, by address: the words that
+// were in this copy of the firmware, kept on the device beside the cache so that ikernel can
+// put them back for a system with a GPU. They are never in this repository: the file is made
+// from the user's firmware when it is prepared. A cache patched by an fwprep that kept no
+// such file has none (a patch already made tells nothing of what was there), and is not
+// restored: its system draws on the CPU as before, until its firmware is installed again.
+//
+//	uuid 5d2c3c24243038ad87c8de1e45cab89c     the cache's, from its header
+//	183aca964 xxxxxxxx                        address and word, hexadecimal, one a line
+const restoreFile = "idroid-restore"
+
+var replaced struct {
+	sync.Mutex
+	uuid  string // "" where the cache has no list of its own: nothing is kept
+	words map[uint64]uint32
+}
+
+// saveReplaced adds what this run's patches replaced to dir's restoreFile. A word the file
+// already has for the cache stays: it is the firmware's.
+func saveReplaced(dir string) error {
+	replaced.Lock()
+	defer replaced.Unlock()
+	if replaced.uuid == "" || len(replaced.words) == 0 {
+		return nil
+	}
+	path := filepath.Join(dir, restoreFile)
+	words := map[uint64]uint32{}
+	for a, w := range replaced.words {
+		words[a] = w
+	}
+	if b, err := os.ReadFile(path); err == nil {
+		lines := strings.Split(string(b), "\n")
+		if len(lines) > 0 && lines[0] == "uuid "+replaced.uuid {
+			for _, l := range lines[1:] {
+				var a uint64
+				var w uint32
+				if n, _ := fmt.Sscanf(l, "%x %x", &a, &w); n == 2 {
+					words[a] = w
+				}
+			}
+		}
+	}
+	addrs := make([]uint64, 0, len(words))
+	for a := range words {
+		addrs = append(addrs, a)
+	}
+	sort.Slice(addrs, func(i, j int) bool { return addrs[i] < addrs[j] })
+	var out strings.Builder
+	fmt.Fprintf(&out, "uuid %s\n", replaced.uuid)
+	for _, a := range addrs {
+		fmt.Fprintf(&out, "%x %08x\n", a, words[a])
+	}
+	return writeFileAtomic(path, []byte(out.String()))
+}
+
+var activePatches = codePatches
+
 func applyCodePatches(b []byte) (int, error) {
 	done := 0
-	for _, p := range codePatches {
+	for _, p := range activePatches {
 		for _, m := range plainMappings(b) {
 			if p.addr < m.addr || p.addr >= m.addr+m.size {
 				continue
@@ -352,9 +455,14 @@ func applyCodePatches(b []byte) (int, error) {
 						return done, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
 					}
 				}
+				replaced.Lock()
 				for i, w := range p.words {
+					if replaced.uuid != "" {
+						replaced.words[p.addr+uint64(i)*4] = le.Uint32(b[off+uint64(i)*4:])
+					}
 					le.PutUint32(b[off+uint64(i)*4:], w)
 				}
+				replaced.Unlock()
 			}
 			done++
 			break
@@ -405,6 +513,7 @@ func hostHWCap(bit uint64) bool {
 // prepareCache prepares the cache files in dir in place and deletes what the device has no
 // use for (the symbols, the atlas).
 func prepareCache(dir string, o Options, progress func(done, total int)) error {
+	selectCodePatches(dir)
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
@@ -450,7 +559,10 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	}
 	close(next)
 	wg.Wait()
-	return failure
+	if failure != nil {
+		return failure
+	}
+	return saveReplaced(dir)
 }
 
 func prepareCacheFile(path string, o Options) error {
@@ -498,6 +610,7 @@ func mapFile(path string, fn func(b []byte) error) error {
 
 // patchCache makes the code patches alone, in a prepared cache: for a patch added since.
 func patchCache(dir string) error {
+	selectCodePatches(dir)
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
@@ -516,7 +629,35 @@ func patchCache(dir string) error {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
 		}
 	}
-	return nil
+	return saveReplaced(dir)
+}
+
+// A watch's root prepared by an older fwprep gets the code patches added since, before a
+// boot (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does,
+// once for each version of the list (a patch already made is left). The Data volume is not
+// touched. The phone's roots are left as they are: their list has no patch that a root made
+// by an older fwprep lacks and needs.
+const watchCachePatchVersion = "1\n" // 1: the empty face gallery
+
+func refreshWatchCachePatches(root string) error {
+	if !isWatch(root) {
+		return nil
+	}
+	dir := filepath.Join(root, "System/Library/Caches/com.apple.dyld")
+	if _, err := os.Stat(filepath.Join(dir, "dyld_shared_cache_arm64e")); err != nil {
+		return nil // no cache yet: an install prepares it with this list
+	}
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+	if b, err := os.ReadFile(stamp); err == nil && string(b) == watchCachePatchVersion {
+		return nil
+	}
+	if err := patchCache(dir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(stamp, []byte(watchCachePatchVersion))
 }
 
 // cloneCache puts the firmware's cache files from src into dir, as clones where the file

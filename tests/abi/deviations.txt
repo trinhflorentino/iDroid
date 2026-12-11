@@ -11,3 +11,13 @@ sockopt | NOSIGPIPE after 0 again | r=0 len=4 value=1 | as above
 vmcopy_eof | read the copy past the end | exit 0 | the copy is of bytes into the destination's own memory, not of the file's object: past the file's end the source reads as zeroes for it, and nothing is left to fault on
 vmcopy_eof | write the copy past the end | exit 0 | as above
 semaphore | destroy again | kr=15 | a request to one of the kernel's own objects carries its port names as they are (kernel/mig.cpp parse): a name that is no right is not refused by the send, the call itself answers it
+setattrlist | no link anywhere, and none | r=-1 errno=45 | a guest path is resolved to a host path, which the host looks up again for each operation: a restriction on the lookup cannot be held until the file is changed, so a call that asks for one is refused (ENOTSUP) rather than answered as if it held
+setattrlist | no link anywhere, a link on the way | r=-1 errno=45 | as above
+setattrlist | no link anywhere, a link at the end | r=-1 errno=45 | as above
+setattrlist | the link after no link anywhere | modification 1700001100.000000005 | as above: the call was refused, so the link's time is the one before
+setattrlist | beneath, and below | r=-1 errno=45 | as above
+setattrlist | beneath, up and down inside | r=-1 errno=45 | as above
+setattrlist | beneath, through a link inside | r=-1 errno=45 | as above
+setattrlist | beneath, out and back | r=-1 errno=45 | as above: refused, with ENOTSUP where XNU says ENOTCAPABLE
+setattrlist | beneath, the directory above | r=-1 errno=45 | as above
+setattrlist | beneath, from the root | r=-1 errno=45 | as above

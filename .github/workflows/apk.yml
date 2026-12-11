@@ -17,9 +17,12 @@ on:
     paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   workflow_dispatch:
 
+# A pull request's newer push ends its older run. A run on main or a tag goes to its end: it is
+# the one whose kept builds (the caches below) every pull request reads, and ended early it keeps
+# none, so each pull request would build Turnip and the Metal bundle for itself.
 concurrency:
   group: apk-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -30,6 +33,11 @@ jobs:
     timeout-minutes: 120
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      # The library takes the metallibs committed in reims-vgpu's working copy, as a Linux host
+      # does, not ones this runner's Xcode compiles: its build script then watches nothing of
+      # Xcode's, whose paths and times differ from runner to runner, and a kept target directory
+      # stays fresh (gpu/README.md).
+      RVG_COMMITTED_METALLIBS: 1
     steps:
       - uses: actions/checkout@v7
         with:
@@ -75,7 +83,9 @@ jobs:
       - uses: actions/cache@v6
         id: bundle
         with:
-          path: build/gpu/bundle/reims-graphics.bundle
+          path: |
+            build/gpu/bundle/reims-graphics.bundle
+            build/gpu/bundle-watch/reims-graphics.bundle
           key: bundle-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh', '.github/workflows/apk.yml') }}
 
       - name: GPU sources
@@ -102,8 +112,9 @@ jobs:
 
       - name: ikernel
         run: scripts/build.sh
-      - name: Speaker driver, IPA installer and DNS bridge (iOS)
+      - name: Camera provider, speaker driver, IPA installer and DNS bridge (iOS)
         run: |
+          scripts/build-camera.sh
           scripts/build-audio.sh
           scripts/build-installer.sh
           scripts/build-dns.sh

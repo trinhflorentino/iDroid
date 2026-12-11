@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "identity.h"
 #include "ipc.h"
 #include "log.h"
 #include "proc.h"
@@ -41,6 +42,7 @@ struct PersonaTable {
   uint8_t info[64][348];  // struct kpersona_info
 };
 PersonaTable* g_personas;
+using proc::kSystemPersona;
 
 void persona_fill(uint8_t* info, uint32_t id, int32_t type, uint32_t uid, const char* name) {
   memset(info, 0, 348);
@@ -65,6 +67,13 @@ PersonaTable* personas() {
       persona_fill(g_personas->info[1], 1001, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
       g_personas->n = 2;
       g_personas->next_id = 2;
+      // A watch's launchd spawns nothing into a persona, and its daemons still ask for the
+      // caller's (containermanagerd refuses a client without one): there every process is
+      // in the kernel's system persona unless it was put in another.
+      if (!identity::phone()) {
+        persona_fill(g_personas->info[2], kSystemPersona, 4 /*PERSONA_SYSTEM*/, 0, "system");
+        g_personas->n = 3;
+      }
     }
   }
   return g_personas;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // sysctl: the values an iPhone 14 (iPhone14,7, D27AP, A15) on iOS 27.2.1 (24B156) reports,
-// with host counts for CPUs and memory.
+// with host counts for CPUs and memory, and the device and system of the root (identity.h).
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -10,6 +10,7 @@
 #include <ctime>
 
 #include "darwin.h"
+#include "identity.h"
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
@@ -59,21 +60,21 @@ const Entry kEntries[] = {
     {"kern.ostype", {1, 1}, [] { return str("Darwin"); }},
     {"kern.osrelease", {1, 2}, [] { return str("27.2.0"); }},
     {"kern.osrevision", {1, 3}, [] { return i32(199506); }},
-    {"kern.version", {1, 4}, [] { return str("Darwin Kernel Version 27.2.0: Tue Oct 13 21:26:30 PDT 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8110"); }},
+    {"kern.version", {1, 4}, [] { return str(identity::get().kern_version); }},
     {"kern.maxvnodes", {1, 5}, [] { return i32(150000); }},
     {"kern.maxproc", {1, 6}, [] { return i32(2000); }},
     {"kern.maxfiles", {1, 7}, [] { return i32(150000); }},
     {"kern.argmax", {1, 8}, [] { return i32(1048576); }},
     {"kern.securelevel", {1, 9}, [] { return i32(0); }},
-    {"kern.hostname", {1, 10}, [] { return str("iPhone"); }},
+    {"kern.hostname", {1, 10}, [] { return str(identity::get().hostname); }},
     {"kern.boottime", {1, 21}, [] { return Value{T::kOpaque, nullptr, 0, &g_boottime, 16}; }},
     {"kern.waketime", {0}, [] { return Value{T::kOpaque, nullptr, 0, &kZeroTimeval, 16}; }},
     {"kern.maxfilesperproc", {1, 29}, [] { return i32(10240); }},
     {"kern.maxprocperuid", {1, 30}, [] { return i32(1000); }},
     {"kern.usrstack64", {1, 59}, [] { return i64(0x170000000); }},
-    {"kern.osversion", {1, 65}, [] { return str("24B156"); }},
-    {"kern.osproductversion", {0}, [] { return str("27.2.1"); }},
-    {"kern.osproductversioncompat", {0}, [] { return str("27.2.1"); }},
+    {"kern.osversion", {1, 65}, [] { return str(identity::get().os_build); }},
+    {"kern.osproductversion", {0}, [] { return str(identity::get().os_version); }},
+    {"kern.osproductversioncompat", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osreleasetype", {0}, [] { return str("User"); }},
     {"kern.secure_kernel", {0}, [] { return i32(1); }},
     {"kern.hv_vmm_present", {0}, [] { return i32(0); }},
@@ -102,8 +103,8 @@ const Entry kEntries[] = {
     {"kern.osbuildconfig", {0}, [] { return str("user"); }},
     {"kern.dyld_flags", {0}, [] { return i64(0); }},
     {"hw.osenvironment", {0}, [] { return str(""); }},
-    {"hw.target", {0}, [] { return str("D27AP"); }},
-    {"hw.jetsam_properties_product_type", {0}, [] { return str("D27"); }},
+    {"hw.target", {0}, [] { return str(identity::get().board); }},
+    {"hw.jetsam_properties_product_type", {0}, [] { return str(identity::get().target_type); }},
     {"hw.ephemeral_storage", {0}, [] { return i32(0); }},
     {"hw.features.allows_security_research", {0}, [] { return i32(0); }},
     {"security.mac.lockdown_mode_state", {0}, [] { return i32(0); }},
@@ -112,8 +113,8 @@ const Entry kEntries[] = {
     {"vm.ecc.enabled", {0}, [] { return i32(0); }},
     {"kern.bootobjectspath", {0}, [] { return str(""); }},
     {"kern.memorystatus_level", {0}, [] { return i32(80); }},
-    {"hw.machine", {6, 1}, [] { return str("iPhone14,7"); }},
-    {"hw.model", {6, 2}, [] { return str("D27AP"); }},
+    {"hw.machine", {6, 1}, [] { return str(identity::get().machine); }},
+    {"hw.model", {6, 2}, [] { return str(identity::get().board); }},
     {"hw.ncpu", {6, 3}, [] { return i32(ncpu()); }},
     {"hw.byteorder", {6, 4}, [] { return i32(1234); }},
     {"hw.physmem", {6, 5}, [] { return i32(memsize() > 0x7fffffff ? 0x7fffffff : memsize()); }},
@@ -137,8 +138,8 @@ const Entry kEntries[] = {
     {"hw.l2cachesize", {0}, [] { return i64(4194304); }},
     {"hw.tbfrequency", {0}, [] { uint64_t f; asm volatile("mrs %0, cntfrq_el0" : "=r"(f)); return i64(static_cast<int64_t>(f)); }},
     {"hw.pagesize32", {0}, [] { return i64(16384); }},
-    {"hw.targettype", {0}, [] { return str("D27"); }},
-    {"hw.product", {0}, [] { return str("iPhone14,7"); }},
+    {"hw.targettype", {0}, [] { return str(identity::get().target_type); }},
+    {"hw.product", {0}, [] { return str(identity::get().machine); }},
     {"hw.nperflevels", {0}, [] { return i32(1); }},
     {"hw.perflevel0.physicalcpu", {0}, [] { return i32(ncpu()); }},
     {"hw.perflevel0.logicalcpu", {0}, [] { return i32(ncpu()); }},
@@ -243,11 +244,8 @@ Sys dyn_read(const Dyn& dv, uint64_t oldp, uint64_t oldlenp) {
   return Sys::ok();
 }
 
-// KERN_PROC_PID: struct kinfo_proc (LP64, 648 bytes on arm64).
-// Layout: XNU bsd/sys/sysctl.h (kinfo_proc, eproc) and bsd/sys/proc.h (extern_proc),
-// as used by the Darwin 27.2 (xnu-13432.42.3) guest. Fill the fields programs read:
-// the pid, the name (powerlogd runs only if its parent's is launchd's), the parent, the ids.
-// A pid not in the table reads as no process: length 0.
+}  // namespace
+
 // The guest's memory as XNU's copyin/copyout reach it: an address not mapped (writable, for
 // a write) is EFAULT for the caller, not a fault in ikernel. A copy-on-write snapshot is
 // write-protected until written (memobj::prepare_write).
@@ -265,6 +263,13 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
   return write() || (memobj::prepare_write(dst, n) && write());
 }
 
+namespace {
+
+// KERN_PROC_PID: struct kinfo_proc (LP64, 648 bytes on arm64).
+// Layout: XNU bsd/sys/sysctl.h (kinfo_proc, eproc) and bsd/sys/proc.h (extern_proc),
+// as used by the Darwin 27.2 (xnu-13432.42.3) guest. Fill the fields programs read:
+// the pid, the name (powerlogd runs only if its parent's is launchd's), the parent, the ids.
+// A pid not in the table reads as no process: length 0.
 Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   constexpr size_t kSize = 648;

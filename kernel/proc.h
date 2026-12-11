@@ -71,8 +71,13 @@ extern int g_nguest_env;
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.
 extern const char* g_panel_env;
-// The persona a process runs in (kNoPersona: none, or no such process).
+// The persona a process runs in (kNoPersona: none, or no such process): the one it was
+// spawned into, or its parent's. A process no spawn put into one is in none on the phone's
+// root, as this kernel has always answered there, and in the system persona on any other
+// (the watch's): its containermanagerd refuses a client that is in no persona. The one answer
+// for every caller, persona(2) and the task's bank voucher alike.
 inline constexpr uint32_t kNoPersona = 0xffffffffu;
+inline constexpr uint32_t kSystemPersona = 99;  // PERSONA_SYSTEM_UID
 uint32_t persona_of_pid(int32_t pid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();

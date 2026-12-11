@@ -25,6 +25,37 @@ const (
 	deviceTreeSize = 51568
 )
 
+// A device's firmware: its IPSW and the members of it install reads. A watch has no OS
+// cryptex: its shared cache is on the System volume.
+type firmwareSet struct {
+	ipswSize       int64
+	systemImage    string
+	systemSize     uint64
+	cryptexImage   string // "" when the firmware has none
+	cryptexSize    uint64
+	deviceTree     string
+	deviceTreeSize uint64
+}
+
+const phoneDevice = "iPhone14,7"
+
+// The firmwares install knows, by device. The watch's is watchOS 27.2 (24S118); the app's
+// FirmwareDownload.java has the same members.
+var firmwares = map[string]firmwareSet{
+	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, deviceTree, deviceTreeSize},
+	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "DeviceTree.n207sap.im4p", 39613},
+}
+
+// members are what install reads of the firmware's IPSW, the device tree first; the
+// images are read in place, so they must be stored, not compressed.
+func (f firmwareSet) members() []ipswMember {
+	m := []ipswMember{{deviceTreeDir + f.deviceTree, f.deviceTreeSize, false}}
+	if f.cryptexImage != "" {
+		m = append(m, ipswMember{f.cryptexImage, f.cryptexSize, true})
+	}
+	return append(m, ipswMember{f.systemImage, f.systemSize, true})
+}
+
 // install makes a root ikernel boots out of the downloaded members, in `root`, which must
 // not exist yet or be what an interrupted install left (it is started over).
 func install(args []string) error {
@@ -35,9 +66,14 @@ func install(args []string) error {
 	local := fl.Bool("local-ipsw", false, "read a seekable IPSW on stdin or a passed descriptor")
 	socket := fl.String("local-ipsw-socket", "", "private Unix socket for IPSW descriptor")
 	keep := fl.Bool("keep", false, "keep the images afterwards")
+	device := fl.String("device", phoneDevice, "the device the firmware is for")
 	fl.Parse(args)
 	if *firmware == "" || *root == "" || *ikernel == "" {
 		usage()
+	}
+	fw, ok := firmwares[*device]
+	if !ok {
+		return fmt.Errorf("no firmware known for %s", *device)
 	}
 	img := func(name string) string { return filepath.Join(*firmware, name) }
 	open := func(name string) (*image, error) { return openImage(img(name)) }
@@ -54,7 +90,7 @@ func install(args []string) error {
 			}
 			defer source.Close()
 		}
-		archive, err := openLocalIPSW(source)
+		archive, err := openLocalIPSW(source, fw)
 		if err != nil {
 			return err
 		}
@@ -63,10 +99,10 @@ func install(args []string) error {
 			return err
 		}
 		// Keep the tiny device tree separate; large AEA members are never copied.
-		if err := os.WriteFile(img(deviceTree)+".local", tree, 0600); err != nil {
+		if err := os.WriteFile(img(fw.deviceTree)+".local", tree, 0600); err != nil {
 			return err
 		}
-		defer os.Remove(img(deviceTree) + ".local")
+		defer os.Remove(img(fw.deviceTree) + ".local")
 		open = func(name string) (*image, error) {
 			r, size, err := archive.section(name)
 			if err != nil {
@@ -81,7 +117,7 @@ func install(args []string) error {
 
 	// The System volume, with what restore leaves of the Data volume under private/var.
 	step("system")
-	im, err := open(systemImage)
+	im, err := open(fw.systemImage)
 	if err != nil {
 		return err
 	}
@@ -92,26 +128,31 @@ func install(args []string) error {
 		return fmt.Errorf("system volume: %w", err)
 	}
 
-	// The OS cryptex, where the System volume's System/Cryptexes/OS points.
-	step("cryptex")
-	im, err = open(cryptexImage)
-	if err != nil {
-		return err
-	}
-	err = extract(im, "", filepath.Join(*root, "private/preboot/Cryptexes/OS"), nil, progressBytes)
-	im.Close()
-	if err != nil {
-		return fmt.Errorf("OS cryptex: %w", err)
+	// The OS cryptex, where the System volume's System/Cryptexes/OS points, and the shared
+	// cache in it; without one the cache is on the System volume.
+	cacheDir := filepath.Join(*root, "System/Library/Caches/com.apple.dyld")
+	if fw.cryptexImage != "" {
+		step("cryptex")
+		im, err = open(fw.cryptexImage)
+		if err != nil {
+			return err
+		}
+		err = extract(im, "", filepath.Join(*root, "private/preboot/Cryptexes/OS"), nil, progressBytes)
+		im.Close()
+		if err != nil {
+			return fmt.Errorf("OS cryptex: %w", err)
+		}
+		cacheDir = filepath.Join(*root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld")
 	}
 
 	step("cache")
-	if err := prepareCache(filepath.Join(*root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld"), HostOptions(),
+	if err := prepareCache(cacheDir, HostOptions(),
 		func(done, total int) { fmt.Printf("progress %d %d\n", done, total) }); err != nil {
 		return fmt.Errorf("shared cache: %w", err)
 	}
 
 	step("registry")
-	treePath := img(deviceTree)
+	treePath := img(fw.deviceTree)
 	if *local {
 		treePath += ".local"
 	}
@@ -131,7 +172,10 @@ func install(args []string) error {
 		}
 	}
 	if !*keep && !*local {
-		for _, name := range []string{systemImage, cryptexImage} {
+		for _, name := range []string{fw.systemImage, fw.cryptexImage} {
+			if name == "" {
+				continue
+			}
 			os.Remove(img(name))
 			os.Remove(img(name) + ".key")
 		}
