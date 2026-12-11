@@ -688,7 +688,11 @@ func refreshWatchCachePatches(root string) error {
 const cacheRewriteVersion = "1\n" // 1: PACGA, and LDAPR on a phone
 
 func refreshCacheRewrites(root string, o Options) error {
-	dir := filepath.Join(root, "System/Library/Caches/com.apple.dyld")
+	// Where install put it: in the OS cryptex when the firmware has one, else on System.
+	dir := filepath.Join(root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld")
+	if _, err := os.Stat(filepath.Join(dir, "dyld_shared_cache_arm64e")); err != nil {
+		dir = filepath.Join(root, "System/Library/Caches/com.apple.dyld")
+	}
 	if _, err := os.Stat(filepath.Join(dir, "dyld_shared_cache_arm64e")); err != nil {
 		return nil // no cache yet: an install prepares it with these
 	}
