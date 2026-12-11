@@ -7,10 +7,15 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <sched.h>
+#include <sys/mman.h>
+
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
 
+#include "loader.h"
 #include "log.h"
 #include "vm.h"
 
@@ -49,8 +54,12 @@ bool jscvt(mcontext_t& m, uint32_t insn) {
   if (exponent == 0x7ff) {
     exception = kInvalid;
   } else if (exponent < 1023) {
-    if (exponent || fraction)
-      exception = exponent == 0 && (fp->fpcr & (1u << 24)) ? kInputDenormal : kInexact;
+    if (exponent == 0 && fraction && (fp->fpcr & (1u << 24))) {  // FZ: a denormal is a zero
+      exception = kInputDenormal;
+      exact = !negative;
+    } else if (exponent || fraction) {
+      exception = kInexact;
+    }
   } else {
     const unsigned shift = exponent - 1023;
     const uint64_t significand = (1ull << 52) | fraction;
@@ -167,6 +176,160 @@ bool ldapr(mcontext_t& m, uint32_t insn) {
   if (rt != 31) m.regs[rt] = value;
   m.pc += 4;
   return true;
+}
+
+// FJCVTZS in the shared cache (JavaScriptCore's and WebCore's ToInt32, which every bitwise
+// operation on a double in JavaScript runs) traps where the host has no JSCVT, at every run.
+// The first trap at one rewrites it: a branch to a stub of its own, which does the same in
+// plain instructions and returns after it. The stubs are in this process's memory in the
+// shared region's gaps, within a branch's reach of the code (as the fast-svc trampolines);
+// its children inherit them with the code.
+//
+// kJscvtRoutine: x0 = the double's bits -> w0 = FJCVTZS's result (x0's upper half zero),
+// NZCV = 0Z00 (Z: the conversion was exact), FPSR |= its exceptions (IOC, IXC, or IDC for a
+// denormal with FPCR.FZ, which is then +0 or -0), as jscvt() above; it uses x1-x3 and the stack not at all.
+//   ubfx x1, x0, #52, #11; cmp x1, #0x7ff; b.eq nan; subs x1, x1, #1023; b.lo small
+//   and x2, x0, #0xfffffffffffff; orr x2, x2, #1 << 52; cmp x1, #52; b.hs left
+//   mov x3, #52; sub x3, x3, x1; lsr x1, x2, x3; lsl x3, x1, x3; cmp x3, x2; cset w3, ne
+//   mov x2, #0x7fffffff; add x2, x2, x0, lsr #63; cmp x1, x2; b.hi invalid
+//   cmp x0, #0; cneg x1, x1, lt; mov w0, w1; cbnz w3, inexact
+//   mov x1, #0x40000000; msr nzcv, x1; ret
+// inexact: mov x1, #0x10
+// flag: mrs x2, fpsr; orr x2, x2, x1; msr fpsr, x2; msr nzcv, xzr; ret
+// left: sub x3, x1, #52; lsl x1, x2, x3; cmp x3, #32; csel x1, x1, xzr, lo
+// invalid: cmp x0, #0; cneg x1, x1, lt; mov w0, w1; mov x1, #1; b flag
+// nan: mov w0, #0; mov x1, #1; b flag
+// small: lsl x2, x0, #1; cbz x2, zero; mov x1, #0x10; lsr x2, x2, #53; cbnz x2, small1
+//   mrs x3, fpcr; tbz x3, #24, small1; mov x1, #0x80; tbnz x0, #63, small1
+//   mov w0, #0; mrs x2, fpsr; orr x2, x2, x1; msr fpsr, x2; mov x1, #0x40000000; msr nzcv, x1; ret
+// small1: mov w0, #0; b flag
+// zero: mov x1, x0; mov w0, #0; cbnz x1, negzero; mov x1, #0x40000000; msr nzcv, x1; ret
+// negzero: msr nzcv, xzr; ret
+constexpr uint32_t kJscvtRoutine[] = {
+    0xD374F801u, 0xF11FFC3Fu, 0x540004E0u, 0xF10FFC21u, 0x54000503u, 0x9240CC02u, 0xB24C0042u,
+    0xF100D03Fu, 0x54000302u, 0xD2800683u, 0xCB010063u, 0x9AC32441u, 0x9AC32023u, 0xEB02007Fu,
+    0x1A9F07E3u, 0xB2407BE2u, 0x8B40FC42u, 0xEB02003Fu, 0x54000248u, 0xF100001Fu, 0xDA81A421u,
+    0x2A0103E0u, 0x35000083u, 0xD2A80001u, 0xD51B4201u, 0xD65F03C0u, 0xD2800201u, 0xD53B4422u,
+    0xAA010042u, 0xD51B4422u, 0xD51B421Fu, 0xD65F03C0u, 0xD100D023u, 0x9AC32041u, 0xF100807Fu,
+    0x9A9F3021u, 0xF100001Fu, 0xDA81A421u, 0x2A0103E0u, 0xD2800021u, 0x17FFFFF3u, 0x52800000u,
+    0xD2800021u, 0x17FFFFF0u, 0xD37FF802u, 0xB4000222u, 0xD2800201u, 0xD375FC42u, 0xB5000182u,
+    0xD53B4403u, 0x36C00143u, 0xD2801001u, 0xB7F80100u, 0x52800000u, 0xD53B4422u, 0xAA010042u,
+    0xD51B4422u, 0xD2A80001u, 0xD51B4201u, 0xD65F03C0u, 0x52800000u, 0x17FFFFDEu, 0xAA0003E1u,
+    0x52800000u, 0xB5000081u, 0xD2A80001u, 0xD51B4201u, 0xD65F03C0u, 0xD51B421Fu, 0xD65F03C0u,
+};
+constexpr uint64_t kStubAreaLen = 0x10000;  // the routine, then a stub every kStubLen bytes
+constexpr uint64_t kStubLen = 64;
+constexpr uint64_t kStubFirst = 0x140;
+static_assert(sizeof kJscvtRoutine <= kStubFirst);
+constexpr uint64_t kBranchReach = 0x07800000;  // 120 MiB, short of a B's 128
+
+struct StubArea { uint64_t lo, next; };
+StubArea g_stub_areas[64];
+std::atomic<int> g_nstub_areas{0};
+std::atomic<int> g_stub_lock{0};
+bool g_stubs_given_up = false;
+
+bool encode_branch(uint64_t from, uint64_t to, uint32_t op, uint32_t* out) {
+  const int64_t delta = static_cast<int64_t>(to - from);
+  if ((delta & 3) || delta < -(int64_t{1} << 27) || delta >= (int64_t{1} << 27)) return false;
+  *out = op | (static_cast<uint32_t>(delta >> 2) & 0x03FFFFFFu);
+  return true;
+}
+
+uint64_t distance(uint64_t a, uint64_t b) { return a > b ? a - b : b - a; }
+
+}  // namespace
+
+int jscvt_stub(uint64_t stub, uint64_t routine, uint64_t site, uint32_t insn, uint32_t out[16]) {
+  const unsigned d = insn & 31, n = (insn >> 5) & 31;
+  int k = 0;
+  out[k++] = 0xD102C3FFu;              // sub sp, sp, #176: past the red zone (128 bytes)
+  out[k++] = 0xA90007E0u;              // stp x0, x1, [sp]
+  out[k++] = 0xA9010FE2u;              // stp x2, x3, [sp, #16]
+  out[k++] = 0xF90013FEu;              // str x30, [sp, #32]
+  out[k++] = 0x9E660000u | (n << 5);   // fmov x0, dN
+  if (!encode_branch(stub + 4 * k, routine, 0x94000000u, &out[k])) return 0;  // bl routine
+  k++;
+  if (d < 4) out[k++] = 0xF90003E0u | (d << 10);   // str x0, [sp, #8 * d]: restored below
+  else if (d == 30) out[k++] = 0xF90013E0u;         // str x0, [sp, #32]
+  else if (d != 31) out[k++] = 0x2A0003E0u | d;     // mov wD, w0
+  out[k++] = 0xA94007E0u;              // ldp x0, x1, [sp]
+  out[k++] = 0xA9410FE2u;              // ldp x2, x3, [sp, #16]
+  out[k++] = 0xF94013FEu;              // ldr x30, [sp, #32]
+  out[k++] = 0x9102C3FFu;              // add sp, sp, #176 (neither touches NZCV)
+  if (!encode_branch(stub + 4 * k, site + 4, 0x14000000u, &out[k])) return 0;  // b site + 4
+  return k + 1;
+}
+
+const uint32_t* jscvt_routine(size_t* n) {
+  *n = sizeof kJscvtRoutine / sizeof kJscvtRoutine[0];
+  return kJscvtRoutine;
+}
+
+void forget_stubs() {
+  g_nstub_areas.store(0, std::memory_order_release);
+  g_stubs_given_up = false;
+}
+
+namespace {
+
+// A branch at pc to one of the stubs: another thread rewrote the FJCVTZS that trapped here.
+bool branches_to_stub(uint64_t pc, uint32_t insn) {
+  if ((insn & 0xFC000000u) != 0x14000000u) return false;
+  const uint64_t to = pc + (static_cast<int64_t>(static_cast<int32_t>(insn << 6)) >> 4);
+  for (int i = 0, n = g_nstub_areas.load(std::memory_order_acquire); i < n; ++i)
+    if (to >= g_stub_areas[i].lo + kStubFirst && to < g_stub_areas[i].lo + kStubAreaLen) return true;
+  return false;
+}
+
+// After the FJCVTZS at pc (in the cache) was emulated: puts a branch to a stub in its place.
+// Where there is no room, it stays and traps.
+void rewrite_jscvt(uint64_t pc, uint32_t insn) {
+  const auto& cache = loader::g_cache;
+  if (!cache.base || pc < cache.base || pc - cache.base >= cache.size) return;
+  while (g_stub_lock.exchange(1, std::memory_order_acquire)) sched_yield();
+  struct Unlock { ~Unlock() { g_stub_lock.store(0, std::memory_order_release); } } unlock;
+  if (*reinterpret_cast<const uint32_t*>(pc) != insn) return;
+  StubArea* area = nullptr;
+  int n = g_nstub_areas.load(std::memory_order_relaxed);
+  for (int i = 0; i < n && !area; ++i) {
+    StubArea& a = g_stub_areas[i];
+    if (a.next + kStubLen <= a.lo + kStubAreaLen && distance(a.lo, pc) < kBranchReach)
+      area = &a;
+  }
+  if (!area) {
+    if (g_stubs_given_up) return;
+    const uint64_t lo = n < 64 ? loader::alloc_code_near(pc, pc + 4, kStubAreaLen) : 0;
+    void* mem = lo && distance(lo, pc) < kBranchReach
+                    ? mmap(reinterpret_cast<void*>(lo), kStubAreaLen, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)
+                    : MAP_FAILED;
+    if (mem == MAP_FAILED) {
+      // Not every trap again looks for room: the rest stay emulated.
+      g_stubs_given_up = true;
+      logf("ikernel: no room for FJCVTZS stubs near %#llx: it stays emulated", (unsigned long long)pc);
+      return;
+    }
+    memcpy(mem, kJscvtRoutine, sizeof kJscvtRoutine);
+    __builtin___clear_cache(static_cast<char*>(mem), static_cast<char*>(mem) + sizeof kJscvtRoutine);
+    if (mprotect(mem, kStubAreaLen, PROT_READ | PROT_EXEC) != 0) {
+      mmap(mem, kStubAreaLen, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+      g_stubs_given_up = true;
+      return;
+    }
+    vm::mark(lo, kStubAreaLen, true);
+    g_stub_areas[n] = {lo, lo + kStubFirst};
+    area = &g_stub_areas[n];
+    g_nstub_areas.store(n + 1, std::memory_order_release);
+  }
+  uint32_t words[16], branch;
+  const uint64_t stub = area->next;
+  const int k = jscvt_stub(stub, area->lo, pc, insn, words);
+  if (!k || !encode_branch(pc, stub, 0x14000000u, &branch)) return;
+  // The stub first, then the branch to it.
+  if (!vm::write_code(stub, words, 4 * k)) return;
+  area->next += kStubLen;
+  vm::write_code(pc, &branch, 4);
 }
 
 }  // namespace
@@ -292,8 +455,13 @@ bool emulate(ucontext_t* uc) {
     return true;
   }
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc) return false;
-  if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
-    return jscvt(m, insn);
+  if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u) {
+    const uint64_t pc = m.pc;
+    if (!jscvt(m, insn)) return false;
+    rewrite_jscvt(pc, insn);
+    return true;
+  }
+  if (g_jscvt && branches_to_stub(m.pc, insn)) return true;  // run it again: the stub's turn
   if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u) {
     const unsigned rd = insn & 31;
     const unsigned rn = (insn >> 5) & 31;

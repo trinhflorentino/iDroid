@@ -636,13 +636,13 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       return;
     }
     case SIGILL:
-      if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) {
-        if (log_on(Log::kSignals)) {
-          uint32_t insn;
-          memcpy(&insn, reinterpret_cast<const void*>(pc), sizeof insn);
-          sigstat::note(sigstat::Kind::kEmulated, pc, insn);
+      if (si->si_code == ILL_ILLOPC) {
+        uint32_t insn;
+        memcpy(&insn, reinterpret_cast<const void*>(pc), sizeof insn);  // before emulate rewrites it
+        if (isa_compat::emulate(uc)) {
+          if (log_on(Log::kSignals)) sigstat::note(sigstat::Kind::kEmulated, pc, insn);
+          return;
         }
-        return;
       }
       if (emulate_sysreg(uc)) return;
       crash_report(sig, si, uc, "illegal instruction");

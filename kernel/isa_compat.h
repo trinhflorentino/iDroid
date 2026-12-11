@@ -18,4 +18,12 @@ bool emulate(ucontext_t* uc);
 // fwprep does the same to the shared cache. Returns how many it rewrote.
 uint64_t rewrite(uint64_t addr, uint64_t len);
 
+// FJCVTZS's stubs (isa_compat.cpp): the words of the stub at `stub` that does insn's work
+// for the FJCVTZS at site and returns after it, with the shared routine at `routine`, into
+// out; how many, 0 if a branch cannot reach. The routine's words.
+int jscvt_stub(uint64_t stub, uint64_t routine, uint64_t site, uint32_t insn, uint32_t out[16]);
+const uint32_t* jscvt_routine(size_t* n);
+// The cache was mapped again: the stubs went with the old mappings.
+void forget_stubs();
+
 }  // namespace idroid::isa_compat

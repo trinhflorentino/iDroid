@@ -575,6 +575,7 @@ const char* shared_cache_dir() {
 }
 
 void map_shared_cache(const char* guest_dir) {
+  isa_compat::forget_stubs();
   g_nknown = 0;
   g_cache = SharedCache{};
   g_nwr_files = 0;
@@ -646,6 +647,7 @@ void map_shared_cache(const char* guest_dir) {
 }
 
 void reset_and_map_shared_cache(const char* guest_dir) {
+  isa_compat::forget_stubs();
   if (g_cache_ready && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
     g_nknown = 0;
@@ -881,6 +883,10 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
 // first instruction: the first process to reach it gets the firmware's words back, in its own
 // copy of the pages, and runs the test on them (their PAC instructions are emulated, slowly,
 // in this one program). Nothing of the firmware is in ikernel for it.
+uint64_t alloc_code_near(uint64_t lo, uint64_t hi, uint64_t len) {
+  return alloc_trampoline_near(lo, hi, len);
+}
+
 bool restore_kept_code(uint64_t pc) {
   constexpr uint32_t kKeptCodeBrk = 0xD420FA40;  // brk #0x7d2
   if (!g_cache.base || pc < g_cache.base || pc - g_cache.base >= g_cache.size || (pc & 3)) return false;

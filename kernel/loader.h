@@ -46,6 +46,9 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len);
 // At brk #0x7d2 in the cache (corecrypto's self-test, where fwprep kept the firmware's words
 // for it): puts them back in this process. True if pc goes on (run the restored code again).
 bool restore_kept_code(uint64_t pc);
+// A free range of len bytes in the shared region's gaps within a branch's reach (120 MiB) of
+// all of [lo, hi); 0 if none. Not marked used.
+uint64_t alloc_code_near(uint64_t lo, uint64_t hi, uint64_t len);
 // Maps a thin arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out);
 
