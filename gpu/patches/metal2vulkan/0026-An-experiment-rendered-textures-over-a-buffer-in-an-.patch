@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C3=ACnh?= <trinhnt.tech@gmail.com>
+Date: Fri, 11 Dec 2026 22:25:12 +0700
+Subject: [PATCH] An experiment: rendered textures over a buffer in an optimal
+ image of their own
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+With M2V_OVER_RENDER_TARGETS set in the environment, a texture over a buffer
+whose image renders (a colour attachment) is not laid in place as the device's
+linear image: it takes the runtime's optimal image, with the copies in and
+back a texture over a buffer takes where no linear image holds it
+(OverCause::Linear). Unset, nothing changes.
+
+On a tiled GPU (ARM's Mali-G68) a linear attachment is loaded and stored
+uncompressed at every rendering, and iOS's compositor renders its drawable,
+an IOSurface in place, several times a frame. This measures whether one copy
+in and one back a command buffer costs less.
+
+Upstream-Status: Inappropriate [an experiment]
+Signed-off-by: Trình <trinhnt.tech@gmail.com>
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 670773d9c16695e89836e9b129502cdd9d8532af..68a7677469ad05294d8f0105d85228a715856a21 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3288,6 +3288,12 @@ fn check_over(
+         plan.linear_inputs = true;
+         plan.linear_inputs = fits(linear_extent(core, shape, plan, laid.handle()));
+     }
++    // shortcut: an experiment for tiled GPUs (Mali): with M2V_OVER_RENDER_TARGETS set, a texture
++    // over a buffer that renders takes the runtime's optimal image and the copies in and back
++    // instead of its linear image in place; make it a policy, or remove it, once measured.
++    if renders && std::env::var_os("M2V_OVER_RENDER_TARGETS").is_some() {
++        return Ok(Err(OverCause::Linear));
++    }
+     Ok(if spilled {
+         Err(OverCause::Spilled)
+     } else if !extent {

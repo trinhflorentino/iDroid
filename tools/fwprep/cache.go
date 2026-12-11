@@ -836,7 +836,11 @@ func refreshCacheRewrites(root string, o Options) error {
 				if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 					return nil
 				}
-				for _, m := range plainMappings(b) {
+				maps, err := plainMappings(b)
+				if err != nil {
+					return err
+				}
+				for _, m := range maps {
 					if m.initp&4 != 0 {
 						rewriteCode(b, m, o)
 					}
