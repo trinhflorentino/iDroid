@@ -414,3 +414,54 @@ func TestApplyCodePatches(t *testing.T) {
 		t.Errorf("restore words %#x, want %#x", got, want)
 	}
 }
+
+// The hash's words change all together, from the firmware's or from their EOR, or not at all.
+func TestApplyWordFixesObjcHash(t *testing.T) {
+	const base = 0x18040E000
+	m := []mapping{{addr: base, size: 0x1000, foff: 0x2000}}
+	fresh := func(eor bool) []byte {
+		b := make([]byte, 0x3000)
+		for _, f := range objcStringHash {
+			w := f.from[0]
+			if eor && len(f.from) > 1 {
+				w = f.from[1]
+			}
+			binary.LittleEndian.PutUint32(b[0x2000+f.addr-base:], w)
+		}
+		return b
+	}
+	got := func(b []byte) []uint32 {
+		var out []uint32
+		for _, f := range objcStringHash {
+			out = append(out, binary.LittleEndian.Uint32(b[0x2000+f.addr-base:]))
+		}
+		return out
+	}
+	var want []uint32
+	for _, f := range objcStringHash {
+		want = append(want, f.to)
+	}
+	for _, eor := range []bool{false, true} {
+		b := fresh(eor)
+		if n := applyWordFixes(b, m, objcStringHash); n != len(objcStringHash) {
+			t.Errorf("eor %v: changed %d", eor, n)
+		}
+		if g := got(b); !slices.Equal(g, want) {
+			t.Errorf("eor %v: %#08x, want %#08x", eor, g, want)
+		}
+		if n := applyWordFixes(b, m, objcStringHash); n != 0 {
+			t.Errorf("eor %v: again changed %d", eor, n)
+		}
+	}
+	// Another firmware's code: nothing.
+	b := fresh(false)
+	binary.LittleEndian.PutUint32(b[0x2000+objcStringHash[2].addr-base:], insnNop)
+	before := got(b)
+	if n := applyWordFixes(b, m, objcStringHash); n != 0 || !slices.Equal(got(b), before) {
+		t.Errorf("changed %d words of other code", n)
+	}
+	// Not in this file's mappings: nothing.
+	if n := applyWordFixes(fresh(false), []mapping{{addr: 0x190000000, size: 0x1000}}, objcStringHash); n != 0 {
+		t.Errorf("changed %d words outside the file", n)
+	}
+}

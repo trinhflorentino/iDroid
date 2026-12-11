@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -62,6 +63,61 @@ var codePatches = []codePatch{
 	{0x184301BB4, []uint32{0xD503237F}, []uint32{branch(0x184301BB4, 0x1846713D8)}},
 	// CAMetalContextCreate() waits 30 s for an IOAcceleratorES service: return NULL at once.
 	{0x1846BA540, nil, []uint32{0xD2800000, 0xD65F03C0}},
+}
+
+// A change to one cache's code made all at once or not at all: each word is one of from (the
+// firmware's, or what an earlier fwprep made of it) and becomes to. Unlike codePatches, these
+// stay where a system has a GPU: ikernel puts nothing of them back.
+type wordFix struct {
+	addr uint64
+	from []uint32
+	to   uint32
+}
+
+// libobjc's C string hash (24B156: the function at 0x18040E528, which only libobjc calls)
+// mixes the string in with PACGA, 8, 4, 2 and 1 bytes at a time, and returns the code's upper
+// half. A host without PACGA runs it as an EOR (plainPacga), whose upper half is the same for
+// a third of the runtime's names (every one shorter than 8 bytes hashes to 0): objc's tables
+// of selectors and classes would put them in one bucket. On a host with CRC32 the steps are
+// CRC32C's and the function returns the CRC, which spreads the names as well as a random
+// hash does. Only this function makes or reads these hashes.
+var objcStringHash = []wordFix{
+	{0x18040E558, []uint32{0x9ACA3108, 0xCA0A0108}, 0x9ACA5D08}, // pacga x8, x8, x10: crc32cx w8, w8, x10
+	{0x18040E57C, []uint32{0x9AC93108, 0xCA090108}, 0x1AC95908}, // pacga x8, x8, x9: crc32cw w8, w8, w9
+	{0x18040E590, []uint32{0x9AC93108, 0xCA090108}, 0x1AC95508}, // pacga x8, x8, x9: crc32ch w8, w8, w9
+	{0x18040E5A0, []uint32{0x9AC93108, 0xCA090108}, 0x1AC95108}, // pacga x8, x8, x9: crc32cb w8, w8, w9
+	{0x18040E5A4, []uint32{0xD360FD00}, 0x2A0803E0},             // lsr x0, x8, #32: mov w0, w8
+}
+
+// applyWordFixes makes fixes in b, a cache file with mappings maps, where its words are all
+// there and each is one of its from (or already its to); else it changes nothing. It returns
+// how many words it changed.
+func applyWordFixes(b []byte, maps []mapping, fixes []wordFix) int {
+	offs := make([]uint64, len(fixes))
+	for i, f := range fixes {
+		found := false
+		for _, m := range maps {
+			if f.addr >= m.addr && f.addr+4 <= m.addr+m.size && m.foff+f.addr-m.addr+4 <= uint64(len(b)) {
+				offs[i], found = m.foff+f.addr-m.addr, true
+				break
+			}
+		}
+		if !found {
+			return 0
+		}
+		w := le.Uint32(b[offs[i]:])
+		if w != f.to && !slices.Contains(f.from, w) {
+			return 0
+		}
+	}
+	n := 0
+	for i, f := range fixes {
+		if le.Uint32(b[offs[i]:]) != f.to {
+			le.PutUint32(b[offs[i]:], f.to)
+			n++
+		}
+	}
+	return n
 }
 
 var le = binary.LittleEndian
@@ -608,6 +664,9 @@ type Options struct {
 	Ldar    bool // LDAPR to LDAR: for a host without RCpc
 	NoPauth bool // XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth
 	Pacga   bool // PACGA to EOR: for a host without generic PAuth
+	// libobjc's string hash on CRC32C (objcStringHash): for a host without generic PAuth
+	// that has CRC32
+	ObjcHash bool
 }
 
 // HostOptions are the options for the machine fwprep runs on (the phone, when the app
@@ -618,14 +677,16 @@ func HostOptions() Options {
 	// A phone with PAuth has RCpc too (both ARMv8.3): there none of them changes anything.
 	arm64 := (runtime.GOOS == "linux" || runtime.GOOS == "android") && runtime.GOARCH == "arm64"
 	return Options{
-		Ldar:    arm64 && !hostHWCap(hwcapLRCPC),
-		NoPauth: arm64 && !hostHWCap(hwcapPACA),
-		Pacga:   arm64 && !hostHWCap(hwcapPACG),
+		Ldar:     arm64 && !hostHWCap(hwcapLRCPC),
+		NoPauth:  arm64 && !hostHWCap(hwcapPACA),
+		Pacga:    arm64 && !hostHWCap(hwcapPACG),
+		ObjcHash: arm64 && !hostHWCap(hwcapPACG) && hostHWCap(hwcapCRC32),
 	}
 }
 
 const (
 	atHWCap    = 16
+	hwcapCRC32 = 1 << 7
 	hwcapLRCPC = 1 << 15
 	hwcapPACA  = 1 << 30
 	hwcapPACG  = 1 << 31
@@ -727,6 +788,9 @@ func prepareCacheFile(path string, o Options) error {
 				rewriteCode(b, m, o)
 			}
 		}
+		if o.ObjcHash {
+			applyWordFixes(b, plain, objcStringHash)
+		}
 		_, err = applyCodePatches(b)
 		return err
 	})
@@ -808,7 +872,7 @@ func refreshWatchCachePatches(root string) error {
 // once for each version, stamped once done. A run stopped half way leaves instructions of
 // both forms, which do the same; the next one finishes. Nothing to do where the host has
 // what they are for.
-const cacheRewriteVersion = "1\n" // 1: PACGA, and LDAPR on a phone
+const cacheRewriteVersion = "2\n" // 1: PACGA, and LDAPR on a phone; 2: libobjc's string hash
 
 func refreshCacheRewrites(root string, o Options) error {
 	// Where install put it: in the OS cryptex when the firmware has one, else on System.
@@ -844,6 +908,9 @@ func refreshCacheRewrites(root string, o Options) error {
 					if m.initp&4 != 0 {
 						rewriteCode(b, m, o)
 					}
+				}
+				if o.ObjcHash {
+					applyWordFixes(b, maps, objcStringHash)
 				}
 				return nil
 			}); err != nil {
@@ -897,6 +964,7 @@ func cacheCmd(args []string) error {
 	o := HostOptions()
 	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
 	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
+	fl.BoolVar(&o.ObjcHash, "objchash", o.ObjcHash, "libobjc's string hash on CRC32C, for a device without generic PAuth that has CRC32 (the default on such a device)")
 	fl.BoolVar(&o.Pacga, "pacga", o.Pacga, "rewrite PACGA to EOR, for a device without generic PAuth (the default on such a device)")
 	fl.Parse(args)
 	if fl.NArg() != 1 || (*from != "" && *patchOnly) {
