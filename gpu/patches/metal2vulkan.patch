@@ -2414,10 +2414,55 @@ index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..cc2e03c2d1bd84b81f4189fa952cc326
  mod error;
  mod event;
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 45de8de36205079ee291d19411ce04e9ca03bf13..a80ce6314d89c8ad9c8257a130067b94c6491e34 100644
+index 45de8de36205079ee291d19411ce04e9ca03bf13..ab5f043606c255f39e904b4f86a56ffdcfa08864 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -1093,6 +1093,18 @@ impl Pass {
+@@ -6,11 +6,13 @@
+ //! level and layer with the identity swizzle, which the texture keeps. Its load actions are
+ //! Vulkan's of the same name: `Load`, `Clear` and `DontCare`; a `Clear` of a unorm, snorm or sRGB
+ //! attachment stores the device's conversion of the clear colour
+-//! ([`PrecisionNote::DeviceColorConversion`], [`RenderPassDescriptor::precision_notes`]). Every
+-//! store action the runtime builds stores: a pass may end its rendering before the encoder ends and
+-//! begin it again, loading what it stored (a memory barrier after a draw that wrote memory, or a
+-//! copy a draw needs first), so a `DontCare` store keeps the texels too, one of the outcomes Metal
+-//! allows. An `Unknown` one, which the encoder sets later, stores too, as Vulkan fixes the store as
++//! ([`PrecisionNote::DeviceColorConversion`], [`RenderPassDescriptor::precision_notes`]). A
++//! `DontCare` store, and the samples of a `MultisampleResolve`, are Vulkan's `DONT_CARE`
++//! (`Target::discards`), so a tiled GPU writes none of their tiles out; but a pass may end its
++//! rendering before the encoder ends and begin it again, loading what it stored (a memory barrier
++//! after a draw that wrote memory, or a copy a draw needs first), and once a texture's pass did,
++//! its passes store it, keeping the texels, one of the outcomes Metal allows. An `Unknown` one,
++//! which the encoder sets later, stores too, as Vulkan fixes the store as
+ //! the rendering begins: on a tile-based device that stores a target Metal would have discarded.
+ //!
+ //! A texture of a format the device samples but does not render, whose word's integer format it
+@@ -117,9 +119,10 @@ pub enum VisibilityResultType {
+ #[non_exhaustive]
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+ pub enum StoreAction {
+-    /// `MTLStoreActionDontCare`: the attachment's texels are undefined after the pass. The
+-    /// runtime keeps them, `VK_ATTACHMENT_STORE_OP_STORE`: a pass that ends its rendering early
+-    /// and begins it again loads what it stored.
++    /// `MTLStoreActionDontCare`: the attachment's texels are undefined after the pass,
++    /// `VK_ATTACHMENT_STORE_OP_DONT_CARE`; where a pass of its texture ended its rendering early
++    /// and began it again, which loads what it stored, `VK_ATTACHMENT_STORE_OP_STORE` (the
++    /// module's documentation).
+     DontCare,
+     /// `MTLStoreActionStore`: the pass's texels are kept, `VK_ATTACHMENT_STORE_OP_STORE`.
+     #[default]
+@@ -747,6 +750,11 @@ pub(crate) struct Target {
+     pub(crate) layout: vk::ImageLayout,
+     pub(crate) load: vk::AttachmentLoadOp,
+     pub(crate) store: vk::AttachmentStoreOp,
++    /// The pass does not keep it (a `DontCare` store, or the samples of a `MultisampleResolve`)
++    /// and stores it `DONT_CARE`: a tiled GPU writes none of its tiles out. Where the encoder ends
++    /// the rendering early its texture is marked, and its passes from then on store it
++    /// (`TextureObject::mark_interrupted`).
++    pub(crate) discards: bool,
+     pub(crate) clear: vk::ClearValue,
+     /// Where its store action resolves, its resolve, boxed: a pass that resolves nothing moves
+     /// no resolve's room.
+@@ -1093,6 +1101,18 @@ impl Pass {
                              .ok_or_else(|| gap(RenderPassKind::ClearFormat))?,
                      },
                  },
@@ -2436,7 +2481,7 @@ index 45de8de36205079ee291d19411ce04e9ca03bf13..a80ce6314d89c8ad9c8257a130067b94
                  LoadAction::Load | LoadAction::DontCare => vk::ClearValue::default(),
              };
              any_resolve |= resolve.is_some();
-@@ -1344,6 +1356,12 @@ impl Pass {
+@@ -1344,6 +1364,12 @@ impl Pass {
                      t.layout = vk::ImageLayout::GENERAL;
                  }
              }
@@ -2449,10 +2494,20 @@ index 45de8de36205079ee291d19411ce04e9ca03bf13..a80ce6314d89c8ad9c8257a130067b94
          }
          Ok(pass)
      }
-@@ -1556,6 +1574,20 @@ fn target(
+@@ -1555,7 +1581,30 @@ fn target(
+     clear: vk::ClearValue,
      resolve: Option<Box<Resolve>>,
  ) -> Result<Target, Error> {
++    let action = store;
      let (load, store) = ops(load, store)?;
++    // What Metal leaves undefined after the pass is not written out, but where a pass of the
++    // texture ended its rendering early, whose begin again loads what the one before stored.
++    let discards = matches!(action, StoreAction::DontCare | StoreAction::MultisampleResolve)
++        && !texture.interrupted();
++    let store = match discards {
++        true => vk::AttachmentStoreOp::DONT_CARE,
++        false => store,
++    };
 +    // A colour the pass does not load (`DontCare`) begins cleared to zero bits. A fragment
 +    // function may read such a colour (`[[color(n)]]`) before any draw of the pass writes it, and
 +    // an Apple GPU answers zeros there, which a program like Core Animation's compositor relies
@@ -2470,6 +2525,14 @@ index 45de8de36205079ee291d19411ce04e9ca03bf13..a80ce6314d89c8ad9c8257a130067b94
      let layout = match attachment.home {
          vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => vk::ImageLayout::ATTACHMENT_OPTIMAL,
          home => home,
+@@ -1566,6 +1615,7 @@ fn target(
+         layout,
+         load,
+         store,
++        discards,
+         clear,
+         resolve,
+         stand_in: None,
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
 index 501fde870372321329312c40629048a296b9b5f9..df153b31e4590bac91b2cfe69c73333d5683b585 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
@@ -2824,7 +2887,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..1a73eec96c252146519266ab6b5b2410
          module,
          entry,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 61b0456130da71e8dff08825e847f6be9ac3fb5e..d894d9e7e4d75be7aa72860e61288e523b1ac47b 100644
+index 61b0456130da71e8dff08825e847f6be9ac3fb5e..7106a20860b911083a3bcd39c8e4e04f0bbac049 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -975,6 +975,10 @@ pub struct RenderCommandEncoder {
@@ -3145,7 +3208,21 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..d894d9e7e4d75be7aa72860e61288e52
              }
              None => self.clear_attachment_reads(),
          }
-@@ -5105,6 +5248,7 @@ impl RenderCommandEncoder {
+@@ -5098,6 +5241,13 @@ impl RenderCommandEncoder {
+         // into while the encoder holds it.
+         unsafe { self.pass.end(&core.device, self.command) };
+         building.count(Metric::RenderingInterrupts);
++        // What this rendering did not store is lost to the one that begins again; the texture's
++        // later passes store it.
++        let pass = &self.pass;
++        let all = (pass.colors.iter().flatten()).chain(&pass.planes).chain(&pass.depth);
++        for t in all.chain(&pass.stencil).filter(|t| t.discards) {
++            t.texture.mark_interrupted();
++        }
+         let recorded = record(building, core);
+         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
+         // texture until it retires; each attachment stays in the layout the pass renders it in,
+@@ -5105,6 +5255,7 @@ impl RenderCommandEncoder {
          // barriers of its own.
          unsafe { self.pass.begin(&core.device, self.command, true) };
          self.wrote = false;
@@ -5584,10 +5661,20 @@ index f8632e0cf67da5ae82cfc133fc8d5f065e15300c..d62d4c4c650df4186c87041f8740161e
              let mut buffers = Buffers::new(&device);
              let out = buffers.of(&device, &[0u8; 32 * 16]);
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d7075cab49a 100644
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..5e5b46e2edbeb582faa8dd148d775a749d92f92a 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -2798,6 +2798,11 @@ struct Plan {
+@@ -432,6 +432,9 @@ impl crate::kept::Handle for Arc<AttachmentView> {
+ struct AttachmentViews {
+     views: Vec<(Arc<AttachmentView>, u64)>,
+     takes: u64,
++    /// A pass that did not keep it (`crate::pass::Target::discards`) ended its rendering early:
++    /// every pass since stores it.
++    interrupted: bool,
+ }
+ 
+ /// The most attachment views `d`'s texture keeps: one for each level and slice a pass renders one
+@@ -2798,6 +2801,11 @@ struct Plan {
      /// query makes the plane with the sampled and feedback usages at the texture's extent
      /// ([`planned`]).
      plane_loop: bool,
@@ -5599,7 +5686,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
  }
  
  impl Plan {
-@@ -2880,6 +2885,8 @@ impl Plan {
+@@ -2880,6 +2888,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -5608,7 +5695,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
              view_formats: self.view_formats.clone(),
              ..*self
          }
-@@ -2896,6 +2903,8 @@ impl Plan {
+@@ -2896,6 +2906,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -5617,7 +5704,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
              ..self.unextended()
          }
      }
-@@ -2912,6 +2921,7 @@ impl Plan {
+@@ -2912,6 +2924,7 @@ impl Plan {
      fn second_plane(&self, format: vk::Format, components: vk::ComponentMapping) -> Plan {
          let render = self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
          let looped = render && self.plane_loop;
@@ -5625,7 +5712,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
          let sampled = self.read || looped;
          let mut usage = vk::ImageUsageFlags::TRANSFER_DST;
          if sampled {
-@@ -2923,6 +2933,9 @@ impl Plan {
+@@ -2923,6 +2936,9 @@ impl Plan {
          if looped {
              usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
          }
@@ -5635,7 +5722,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
          Plan {
              format,
              usage,
-@@ -2931,10 +2944,11 @@ impl Plan {
+@@ -2931,10 +2947,11 @@ impl Plan {
              storage: false,
              twin: None,
              storage_reads: false,
@@ -5651,7 +5738,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
              },
              extended: false,
              attachment_word: None,
-@@ -2949,6 +2963,8 @@ impl Plan {
+@@ -2949,6 +2966,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -5660,7 +5747,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
              ..*self
          }
      }
-@@ -3882,6 +3898,23 @@ fn planned(
+@@ -3882,6 +3901,23 @@ fn planned(
              plan.plane_loop = fits(&core.image_format_properties(&info));
          }
      }
@@ -5684,7 +5771,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
      if !plan.read && !attachment_reads {
          plan.sampled = None;
      }
-@@ -4171,6 +4204,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
+@@ -4171,6 +4207,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
          linear_loop: false,
          linear_inputs: false,
          plane_loop: false,
@@ -5692,6 +5779,26 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
      })
  }
  
+@@ -7959,6 +7996,19 @@ pub(crate) trait TextureObject {
+         Some((&named.buffer, copy))
+     }
+ 
++    /// Whether a pass that did not keep it ended its rendering early ([`mark_interrupted`]).
++    ///
++    /// [`mark_interrupted`]: TextureObject::mark_interrupted
++    fn interrupted(&self) -> bool {
++        lock(&self.object().attachments).interrupted
++    }
++
++    /// Notes that a pass that did not keep it ended its rendering early: its passes store it from
++    /// now on, so a rendering begun again loads what the one before kept.
++    fn mark_interrupted(&self) {
++        lock(&self.object().attachments).interrupted = true;
++    }
++
+     /// For the device tests: the attachment views it keeps, each its level and first layer in the
+     /// image and its layer count, in no order.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
 index b2841d6d4ac3aaa08d4a1d5b0697ab89fc1b9d88..61d752ad83a19ae20f8b30df5b98e22a6d828351 100644
 --- a/crates/metal2vulkan-runtime/src/times.rs
@@ -5735,6 +5842,117 @@ index 06d3be6bc0606dad65328965e866faa53f9a7483..32900c39c5fa1584a88055f0e53b0989
      /// Whether a query counts the draws: begun in the rendering, it ends there, so nothing may
      /// end the rendering before the segment does.
      pub(crate) fn counting(&self) -> bool {
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_005.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_005.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_012.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_012.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_020.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_020.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_024.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_024.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_042.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_042.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_047.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_047.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_053.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_053.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_055.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_055.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_057.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_057.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_058.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_058.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_060.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_060.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_062.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_062.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_063.jsonl b/crates/metal2vulkan-validation/corpus/observations/refusals/vulkan/shard_063.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_004.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_004.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_006.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_006.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_007.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_007.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_009.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_009.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_012.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_012.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_014.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_014.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_016.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_016.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_017.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_017.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_027.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_027.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_028.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_028.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_029.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_029.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_031.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_031.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_034.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_034.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_039.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_039.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_040.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_040.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_044.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_044.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_047.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_047.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_048.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_048.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_049.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_049.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_051.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_051.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_052.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_052.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_054.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_054.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_060.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_060.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_062.jsonl b/crates/metal2vulkan-validation/corpus/observations/vulkan/shard_062.jsonl
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
 diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
 index 0fbcc07c063a70c43c4e64fd9a0e6a5a28fcd0bc..ade239456b77aa46dd1f379dd7adb780b54675d8 100644
 --- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
