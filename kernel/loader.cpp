@@ -469,8 +469,10 @@ void patch_shared_cache_fast_svc() {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
     memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
     const char* name = reinterpret_cast<const char*>(base + info.path_offset);
+    // IOKit's own: IOConnectTrap (iokit_user_client_trap), IOSurface's lock and unlock.
     bool do_svc = (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
-                   strcmp(name, "/usr/lib/dyld") == 0);
+                   strcmp(name, "/usr/lib/dyld") == 0 ||
+                   strcmp(name, "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") == 0);
     bool do_tpidr = do_svc ||
                     strcmp(name, "/usr/lib/system/libsystem_malloc.dylib") == 0 ||
                     strcmp(name, "/usr/lib/system/libdispatch.dylib") == 0 ||
