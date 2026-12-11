@@ -73,14 +73,20 @@ final class LogShare {
         a.startActivity(chooser);
     }
 
-    /** What files/ holds, one level down: which debugging files are there, how big things are. */
+    /**
+     * What files/ holds, one level down: which debugging files are there, how big things are,
+     * and when each file was last written. A log is not always this boot's: gpu-probe.log is
+     * written by the first-run guide alone, so after an update it is still the older version's.
+     */
     private static String listing(File home) {
         StringBuilder s = new StringBuilder("files/:\n");
         File[] files = home.listFiles();
         if (files == null) return s.append("  (cannot list)\n").toString();
         Arrays.sort(files);
+        SimpleDateFormat time = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT);
         for (File f : files)
-            s.append("  ").append(f.getName()).append(f.isDirectory() ? "/" : "  " + f.length() + " bytes").append('\n');
+            s.append("  ").append(f.getName()).append(f.isDirectory() ? "/"
+                    : "  " + f.length() + " bytes  " + time.format(new Date(f.lastModified()))).append('\n');
         return s.toString();
     }
 

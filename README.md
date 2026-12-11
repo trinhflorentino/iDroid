@@ -105,6 +105,28 @@ The in-app setup guide checks your device automatically. See
    newly restored iPhone. Later boots take under a minute and go straight to the Home Screen
    (there is no lock screen, and the side button does not lock).
 
+### Running in Docker
+
+You can also run iDroid on an `arm64` Linux host (Linux 5.13+) or an Apple Silicon Mac
+(via OrbStack, Docker Desktop, or Colima) with at least 8 GB of RAM available to Docker
+(on macOS, allocate at least 8 GB to the Docker VM) and ~40 GB free disk:
+
+```sh
+docker run --rm -it \
+  --platform linux/arm64 \
+  --security-opt seccomp=unconfined \
+  -p 127.0.0.1:8080:8080 \
+  -v idroid-data:/data \
+  ghcr.io/tiann/idroid:latest
+```
+
+The image contains no Apple firmware: on first start, it downloads the required iOS
+firmware (~11 GB) from Apple's servers into the `idroid-data` volume and prepares the
+rootfs; subsequent runs reuse that volume. Once booted, open http://127.0.0.1:8080 for the
+interactive web viewer. See [Dockerfile](Dockerfile) and
+[docker-compose.yml](docker-compose.yml) to build locally or mount optional guest
+components.
+
 ### Troubleshooting & bug reports
 
 Read [KNOWN-ISSUES.md](KNOWN-ISSUES.md) before opening an issue. To share logs for a bug
@@ -162,7 +184,7 @@ Other people's work in the repository and in the app stays under its own license
   under the GNU GPL (version 2 or later) or LGPL (version 3 or later); the patches, and
   `gpu/bundle/compat/` that the bundle's build uses, carry those licenses
   (`GPL-2.0-or-later OR LGPL-3.0-or-later`). The app carries the two built from their
-  sources at the commits `scripts/gpu-sources.sh` pins, with these patches.
+  sources at the commits `gpu/sources.lock` pins, with these patches.
 - `tools/fwprep/aea/` is blacktop's, under the MIT license
   ([its LICENSE](tools/fwprep/aea/LICENSE)).
 

@@ -1376,7 +1376,7 @@ class Host {
         // the display show none (the framebuffer's surfaces go as the panel is turned off).
         bool asked = false;
         post(bytes_of(release), RGFX_EVT_COMPLETE, &reply, nullptr, [&] {
-          if (!asked) asked = present_none("a block's release waits");
+          if (!asked) asked = present_none("a block's release waits", release.offset);
           return false;
         });
         if (status_of(reply) != RGFX_STATUS_OK) {
@@ -1512,6 +1512,13 @@ class Host {
         }
         std::vector<uint8_t> reply;
         uint64_t seqno = 0;
+        if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface)) {
+          RgfxTextureFromIOSurface texture;
+          memcpy(&texture, struct_in, sizeof texture);
+          constexpr uint32_t kShaderRead = 1;
+          if (texture.desc.usage == kShaderRead)
+            wait_for_surface_writers(c.context, texture.iosurface_id);
+        }
         int32_t r = post(std::vector<uint8_t>(struct_in, struct_in + size), reply_type, &reply, &seqno, gone);
         bool closed_since;
         {
@@ -2040,7 +2047,9 @@ class Host {
         for (uint64_t o = sizeof(RgfxCommandBuffer); o + sizeof(RgfxOpHeader) <= record.size();) {
           RgfxOpHeader h;
           memcpy(&h, record.data() + o, sizeof h);
-          if (h.len < sizeof h || h.len % 8) break;
+          // The op is the record's, whole: a length past it is a record cut short, and its
+          // body is not read.
+          if (h.len < sizeof h || h.len % 8 || h.len > record.size() - o) break;
           if (h.tag == 1) {
             ++c.passes;
             if (g_trace) {
@@ -2245,6 +2254,27 @@ class Host {
     return false;
   }
 
+  // A read-only IOSurface view can reach the compositor before another context's
+  // render pass finishes. The two queues do not order the first sample after that write.
+  void wait_for_surface_writers(uint32_t context, uint32_t surface) {
+    std::vector<std::pair<uint64_t, uint64_t>> writes;
+    {
+      std::lock_guard<std::mutex> hold(surface_lock_);
+      auto it = surfaces_.find(surface);
+      if (it == surfaces_.end()) return;
+      for (const auto& w : it->second.writes)
+        if ((w.first >> RGFX_CONTEXT_OBJ_ID_SHIFT) != context) writes.push_back(w);
+    }
+    if (writes.empty()) return;
+    std::unique_lock<std::mutex> queues(lock_);
+    const bool ready = queues_changed_.wait_for(queues, std::chrono::milliseconds(500), [&] {
+      return std::none_of(writes.begin(), writes.end(), [&](const auto& w) {
+        return still_runs(w.first, w.second);
+      });
+    });
+    if (!ready) VERBOSE("surface %u: a read view still has pending writes after 500 ms", surface);
+  }
+
   // The kext's selector 0x109, in place: the block of the surface in[4], whose pages are the
   // in[7] bytes of the surface RAM from in[6]. A new block names them to the device, cached; a
   // block there is shared with the asker's context.
@@ -2392,7 +2422,7 @@ class Host {
     // As a block's free: the display lets go of the surface it shows where the release waits.
     bool asked = false;
     post(bytes_of(release), RGFX_EVT_COMPLETE, &reply, nullptr, [&] {
-      if (!asked) asked = present_none("a surface block's release waits");
+      if (!asked) asked = present_none("a surface block's release waits", release.offset);
       return false;
     });
     hold.lock();
@@ -2691,9 +2721,12 @@ class Host {
   }
 
   // The display shows no surface, where it showed one. `why` for the log, null for none.
-  bool present_none(const char* why) {
+  bool present_none(const char* why, uint64_t releasing = 0) {
     std::lock_guard<std::mutex> hold(present_lock_);
     if (!shown_surface_) return false;
+    // A release can wait on other GPU work. Clearing an unrelated surface
+    // before its window copy would lose the last frame until the next swap.
+    if (releasing && shown_block_ && releasing != shown_block_) return false;
     if (why) VERBOSE("the display lets go of surface %u: %s", shown_surface_, why);
     post_present(0);
     return true;
@@ -2711,11 +2744,13 @@ class Host {
     // A surface in place is shown as of its CPU generation: the device reads its pages first
     // where a CPU wrote them since it last did.
     bool cached = false;
+    shown_block_ = 0;
     if (surface) {
       std::lock_guard<std::mutex> hold(surface_lock_);
       auto it = surfaces_.find(surface);
       if (it != surfaces_.end() && !it->second.making && !it->second.releasing) {
         cached = true;
+        shown_block_ = it->second.offset;
         message.gen.cpu_gen = it->second.cpu_gen;
       }
     }
@@ -2725,6 +2760,7 @@ class Host {
     post(std::move(bytes), 0, nullptr, &seqno, [] { return false; });
     presents_[seqno] = surface;
     shown_surface_ = surface;
+    shown_seqno_ = seqno;
     return seqno;
   }
 
@@ -2736,6 +2772,8 @@ class Host {
     if (status == RGFX_STATUS_OK) {
       refused_surface_ = 0;
     } else {
+      // A refused replacement leaves the previous surface on the display.
+      if (seqno == shown_seqno_) shown_block_ = 0;
       refused_surface_ = it->second;
       if (++presents_refused_ <= 10 || presents_refused_ % 256 == 0)
         say("the display: the present of surface %u was answered %u (%u so far)", it->second, status,
@@ -2850,6 +2888,8 @@ class Host {
   std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
   uint32_t refused_surface_ = 0;
   uint32_t shown_surface_ = 0;  // the last asked for, 0 for none
+  uint64_t shown_seqno_ = 0;
+  uint64_t shown_block_ = 0;    // its in-place block's offset, 0 if unknown
   uint32_t presents_refused_ = 0;
 
   std::mutex size_cache_lock_;

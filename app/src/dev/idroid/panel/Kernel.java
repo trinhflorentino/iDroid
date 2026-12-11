@@ -21,6 +21,11 @@ import java.net.Socket;
 final class Kernel {
     private static final String TAG = "iDroid";
     private static final long PANEL_GONE_MS = 5000;  // for a killed system's panel link to close
+    /**
+     * The port of the running system's panel link; the speaker's is the one after it.
+     * PanelLink.PORT, unless another program had that pair when the system was booted (#114).
+     */
+    static volatile int panelPort = PanelLink.PORT;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
@@ -43,12 +48,16 @@ final class Kernel {
     static synchronized State boot(Context c) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
+        panelPort = savedPort(c);  // of a system an earlier app process booted
         if (panelAnswers()) return State.RUNNING;
         synchronized (bootLock) {
             killAll();  // what is left of a boot that no longer serves the panel
             ++generation;  // a watcher of the last boot's end belongs to that one, not this
         }
         File home = home(c);
+        java.util.List<String> extra = lines(new File(home, "ikernel.args"));
+        Integer override = overridePort(extra);
+        int port = override != null ? override : freePorts();
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
@@ -74,7 +83,11 @@ final class Kernel {
             cmd.add("--guest-env");
             cmd.add("CA_DISABLE_ASYNCHRONOUS=1");
         }
-        cmd.addAll(lines(new File(home, "ikernel.args")));
+        if (override == null && port != PanelLink.PORT) {
+            cmd.add("--panel-port");
+            cmd.add(String.valueOf(port));
+        }
+        cmd.addAll(extra);
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
         try {
@@ -83,6 +96,8 @@ final class Kernel {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"))
                     .start();
+            panelPort = port;
+            savePort(c, port);
             Log.i(TAG, "booted: " + ikernel);
             return State.RUNNING;
         } catch (IOException e) {
@@ -186,6 +201,7 @@ final class Kernel {
      * never takes the old one's last moments for the new one running.
      */
     static synchronized void switchTo(Context c, Device d) {
+        if (process == null) panelPort = savedPort(c);
         killAll();
         process = null;
         // The processes are ending, not ended: until the old system's panel link is gone a
@@ -202,12 +218,108 @@ final class Kernel {
         process = null;
     }
 
+    /**
+     * Does a system serve the panel link? A connection alone does not say so: another
+     * program may listen on the port (a Frida server's default is 27042, #114), and taken
+     * for a running system it left the screen black with nothing booted. A panel sends its
+     * power state, 'IDPW', to a client at once (kernel/hostlink.cpp, serve_client).
+     */
     private static boolean panelAnswers() {
+        int port = panelPort;
+        if (port <= 0) return false;
         try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress("127.0.0.1", PanelLink.PORT), 300);
+            s.connect(new InetSocketAddress("127.0.0.1", port), 300);
+            s.setSoTimeout(1000);
+            byte[] magic = new byte[4];
+            new java.io.DataInputStream(s.getInputStream()).readFully(magic);
+            return java.nio.ByteBuffer.wrap(magic).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt()
+                    == PanelLink.POWER;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Effective `--panel-port` from ikernel.args (last value wins, matching kernel/main.cpp),
+     * or null when absent. Preserves 0 (disabled).
+     */
+    private static Integer overridePort(java.util.List<String> args) {
+        Integer port = null;
+        for (int i = 0; i < args.size(); i++) {
+            String arg = args.get(i);
+            if (!arg.startsWith("-")) break;
+            if ("--panel-port".equals(arg) && i + 1 < args.size()) {
+                try {
+                    int p = Integer.parseInt(args.get(++i));
+                    port = p > 0 && p < 65535 ? p : 0;
+                } catch (NumberFormatException e) {
+                    port = 0;
+                }
+            } else if (i + 1 < args.size()) {
+                i++;  // every ikernel option takes one value
+            }
+        }
+        return port;
+    }
+
+    /**
+     * The port for a boot's panel link: PanelLink.PORT where it and the one after it (the
+     * speaker's) can be bound, else the first such pair after them. The system killAll just
+     * ended may hold its sockets a moment longer, so the usual pair is given a second.
+     */
+    private static int freePorts() {
+        long deadline = android.os.SystemClock.uptimeMillis() + 1000;
+        while (!canBind(PanelLink.PORT) || !canBind(PanelLink.PORT + 1)) {
+            if (android.os.SystemClock.uptimeMillis() < deadline) {
+                android.os.SystemClock.sleep(50);
+                continue;
+            }
+            for (int port = PanelLink.PORT + 2; port < PanelLink.PORT + 34; port += 2) {
+                if (canBind(port) && canBind(port + 1)) {
+                    Log.w(TAG, "another program has port " + PanelLink.PORT + ": the panel link on " + port);
+                    return port;
+                }
+            }
+            break;  // none: as before, and ikernel.log says that it cannot listen
+        }
+        return PanelLink.PORT;
+    }
+
+    private static boolean canBind(int port) {
+        try (java.net.ServerSocket s = new java.net.ServerSocket()) {
+            s.setReuseAddress(true);  // as ikernel binds it (SO_REUSEADDR)
+            s.bind(new InetSocketAddress("127.0.0.1", port));
             return true;
         } catch (IOException e) {
             return false;
+        }
+    }
+
+    /** The port the device's running system was booted with: kept for a later app process. */
+    private static File portFile(Context c) {
+        return new File(home(c), "panel.port");
+    }
+
+    private static int savedPort(Context c) {
+        java.util.List<String> saved = lines(portFile(c));
+        try {
+            int port = saved.isEmpty() ? PanelLink.PORT : Integer.parseInt(saved.get(0));
+            return port >= 0 && port < 65535 ? port : PanelLink.PORT;
+        } catch (NumberFormatException e) {
+            return PanelLink.PORT;
+        }
+    }
+
+    private static void savePort(Context c, int port) {
+        File f = portFile(c);
+        if (port == PanelLink.PORT) {
+            f.delete();
+            return;
+        }
+        try (java.io.FileWriter w = new java.io.FileWriter(f)) {
+            w.write(port + "\n");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot keep the panel link's port", e);
         }
     }
 
@@ -222,9 +334,12 @@ final class Kernel {
      * ended in HOST_EXIT_MS is killed. Not on the main thread: boot's callers run it on their own.
      */
     private static void killAll() {
+        long began = android.os.SystemClock.uptimeMillis();
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;
         int self = android.os.Process.myPid();
+        int uid = android.os.Process.myUid();
+        int mine = 0;
         java.util.List<Integer> hosts = new java.util.ArrayList<>();
         for (File e : entries) {
             int pid;
@@ -234,6 +349,17 @@ final class Kernel {
                 continue;
             }
             if (pid == self) continue;
+            // A phone's /proc holds a thousand entries and most are other apps' processes: their
+            // exe cannot be read (EACCES), so a readlink at each is a refused permission check,
+            // and on a phone that is most of what this scan costs (AGENTS.md: seconds). The
+            // owner of the directory is the process's uid: one stat, which never looks at the
+            // exe, tells whose it is, and only this app's - ikernel's, the GPU host's - go on.
+            try {
+                if (Os.stat(e.getPath()).st_uid != uid) continue;
+            } catch (ErrnoException x) {
+                continue;
+            }
+            ++mine;
             try {
                 String exe = Os.readlink("/proc/" + pid + "/exe");
                 if (exe.endsWith("/libikernel.so")) {
@@ -248,6 +374,12 @@ final class Kernel {
                 // not ours, or gone
             }
         }
+        // What the scan cost, for a bug report: a phone's /proc is a thousand entries and this
+        // used to readlink at nearly every one (AGENTS.md: seconds), so the number says whether
+        // the uid check is doing what it is there for. Before the wait below, which is the GPU
+        // host's time, not the scan's.
+        Log.i(TAG, "killAll: " + entries.length + " entries, " + mine + " ours, "
+                + (android.os.SystemClock.uptimeMillis() - began) + " ms");
         for (int pid : hosts) {
             try {
                 Os.kill(pid, android.system.OsConstants.SIGTERM);

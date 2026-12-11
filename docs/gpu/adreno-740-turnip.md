@@ -22,7 +22,7 @@ device address, which the translator's shaders compute with in 64 bits. Turnip h
 compiler lowers 64-bit integers to pairs of 32-bit ones), and the other four as well, but for one:
 the calibrated timestamps, which Turnip's KGSL backend reads with
 `IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS`, which a Linux 5.15 vendor kernel does not have. The
-runtime takes a device without them (`metal2vulkan.patch`, `floor::CALIBRATION_EXTENSIONS`): its
+runtime takes a device without them (`gpu/patches/metal2vulkan`, `floor::CALIBRATION_EXTENSIONS`): its
 command buffers run untimed, as one that finds no timestamp pair does.
 
 ## How Turnip is loaded
@@ -44,6 +44,33 @@ The app tries the driver the last host that took a device had first (`files/gpu-
 with the package's install and the system's build: after an update of either, the device's own
 first again), then the other, once the first host has ended and freed the socket: on a device
 whose own driver is above the floor nothing changes.
+
+## Built without Mesa's Android extension filter
+
+Mesa built for Android only advertises the KHR extensions that the Android release it targets
+(`platform-sdk-version`, 33 here) knows about. This is the `android-strict` option. It is on by
+default so that a system driver passes Android's conformance tests. Our Turnip is not a system
+driver: only `gpu-host` loads it. So `scripts/build-gpu.sh` builds it with
+`-Dandroid-strict=false`, and it advertises everything it implements.
+
+With the filter on, the screen froze shortly after the Home Screen appeared:
+
+1. The filter hid `VK_KHR_maintenance8` (allowed from Android API 37), the feature that lets a
+   shader sample a texture at an offset computed at run time.
+2. Without it, metal2vulkan turns each such sample into a switch over all 256 possible offsets.
+3. `cameracaptured` compiles kernels with those samples inside loops while the system starts.
+   Mesa's compiler does not finish them: `nir_opt_peephole_select` was still running after five
+   minutes, and the host's memory had grown to about 800 MB.
+4. The host has four compile threads. Each one gets stuck in one of these kernels, so no other
+   process gets a pipeline or a library compiled, and nothing is drawn any more. Four cores stay
+   busy until Android ends the app.
+
+To check for it, start the host with `REIMS_VGPU_LOG=warn,reims_vgpu::graphics::compile=debug`
+and look in `gpu-host.log` for compiles that begin and never end.
+
+Measured on a Galaxy S23 Ultra (Android 16): in each of three boots with the filter, 4 of about
+4,340 compiles never ended, the same four kernels every time. In two boots without it every
+compile ended (9,802 and 12,161 of them), the longest in 0.45 s.
 
 ## TP_UBWC_FLAG_HINT: diamond-shaped black dots
 

@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -23,6 +24,8 @@
 #include <ctime>
 #include <utility>
 
+#include "bsd_fd.h"
+#include "commpage.h"
 #include "hostlink.h"
 #include "iokit.h"
 #include "isa_compat.h"
@@ -122,7 +125,6 @@ void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
   st->st_mode = (raw ? S_IFCHR : S_IFBLK) | 0640;
   st->st_nlink = 1;
   st->st_gid = 5;  // operator
-  st->st_rdev = rdev;
   st->st_ino = 0x300 + (rdev & 0xff) * 2 + raw;
   st->st_blksize = 4096;
 }
@@ -172,6 +174,38 @@ Sys open_camera(int flags, uint8_t stream) {
   return host(fd);
 }
 
+// The actuator (guest/audio): the waveform of iOS's haptics, to the app that has a motor to
+// play it on. The app listens while it is on the screen, and the driver opens this each time
+// iOS starts the actuator: with no app there the haptics go nowhere. Each write is one IO
+// cycle of 16-bit samples, 48000 a second in one channel, taken whole or not at all.
+Sys open_haptic(int flags) {
+  if (strcmp(g_exe_path, "/usr/libexec/audiomxd") || (flags & O_ACCMODE) != O_WRONLY)
+    return Sys::fail(d::EACCES_);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  if (snprintf(address.sun_path, sizeof address.sun_path, "%s/../haptic.sock", path::root()) >=
+      static_cast<int>(sizeof address.sun_path))
+    return Sys::fail(d::ENAMETOOLONG_);
+  // Never waits, the connection included: the caller holds up the audio server.
+  int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | ((flags & O_CLOEXEC) ? SOCK_CLOEXEC : 0), 0);
+  if (fd < 0) return host(fd);
+  ucred peer{};
+  socklen_t peer_len = sizeof peer;
+  int err = 0;
+  if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0)
+    err = errno;
+  else if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 || peer.uid != getuid())
+    err = EACCES;
+  if (err) {
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  // The app leaves with the connection open, and a write to it then is EPIPE: the driver has
+  // asked for that (signal(SIGPIPE, SIG_IGN)), but the guest's sigaction records nothing yet.
+  signal(SIGPIPE, SIG_IGN);
+  return host(fd);
+}
+
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
@@ -195,6 +229,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   }
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
+  if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
     // so nothing else may hold it first.
@@ -217,6 +252,7 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
   if (r != 0 && errno == ENOENT && disk_node(host_path, &raw, &rdev, nullptr)) {
     disk_stat(&st, raw, rdev);
     d::stat_from_linux(st, gp<d::stat64_>(out));
+    gp<d::stat64_>(out)->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
     return Sys::ok();
   }
   if (r != 0) return Sys::fail(d::err(errno));
@@ -410,50 +446,13 @@ Sys do_fcntl(const uint64_t* a) {
 }
 
 Sys do_getdirentries64(const uint64_t* a) {
-  int fd = static_cast<int>(a[0]);
-  uint8_t* out = gp<uint8_t>(a[1]);
-  size_t cap = a[2];
-  char buf[8192];
-  size_t used = 0;
-  while (true) {
-    off_t pos = lseek(fd, 0, SEEK_CUR);
-    long n = syscall(SYS_getdents64, fd, buf, sizeof buf < cap ? sizeof buf : cap);
-    if (n < 0) return Sys::fail(d::err(errno));
-    if (n == 0) break;
-    long i = 0;
-    bool full = false;
-    while (i < n) {
-      auto* e = reinterpret_cast<struct dirent64*>(buf + i);
-      size_t namlen = strlen(e->d_name);
-      size_t rec = (8 + 8 + 2 + 2 + 1 + namlen + 1 + 7) & ~size_t{7};
-      if (used + rec > cap) {
-        lseek(fd, pos, SEEK_SET);  // resume at this entry next time
-        full = true;
-        break;
-      }
-      uint8_t* r = out + used;
-      uint64_t ino = e->d_ino, seek = static_cast<uint64_t>(e->d_off);
-      uint16_t reclen = static_cast<uint16_t>(rec), nl = static_cast<uint16_t>(namlen);
-      memcpy(r, &ino, 8);
-      memcpy(r + 8, &seek, 8);
-      memcpy(r + 16, &reclen, 2);
-      memcpy(r + 18, &nl, 2);
-      r[20] = e->d_type;
-      memcpy(r + 21, e->d_name, namlen + 1);
-      used += rec;
-      pos = e->d_off;
-      i += e->d_reclen;
-    }
-    if (full || used) {
-      if (!full) lseek(fd, pos, SEEK_SET);
-      break;
-    }
-  }
-  if (a[3]) {
-    int64_t p = lseek(fd, 0, SEEK_CUR);
-    memcpy(gp<uint8_t>(a[3]), &p, 8);
-  }
-  return Sys::ok(used);
+  int64_t base = 0;
+  int e = 0;
+  int64_t n = bsd_fd::getdirentries64(static_cast<int>(a[0]), gp<uint8_t>(a[1]), a[2],
+                                     a[3] ? &base : nullptr, &e);
+  if (n < 0) return Sys::fail(e);
+  if (a[3]) memcpy(gp<uint8_t>(a[3]), &base, 8);
+  return Sys::ok(static_cast<uint64_t>(n));
 }
 
 // ulock: the low byte of op is the type (XNU: 1 COMPARE_AND_WAIT, 2 UNFAIR_LOCK,
@@ -961,6 +960,34 @@ Sys do_ulock_wake(uint32_t op, uint64_t addr) {
   _exit(status);
 }
 
+// The eventlink traps answer as libsystem_kernel unpacks them: the count in the low 56
+// bits, the kern_return_t in the high 8 (and never an errno).
+Sys eventlink_result(uint64_t kr, uint64_t count) {
+  return Sys::ok(kr << 56 | (count & 0x00FFFFFFFFFFFFFFull));
+}
+
+// (port, wait count, [signal count,] deadline, clock id, option): a deadline in mach
+// absolute time, 0 for none; MELSW_OPTION_NO_WAIT (1) does not wait at all.
+Sys eventlink_wait_trap(const uint64_t* a, bool signal) {
+  const uint64_t deadline = a[signal ? 3 : 2], option = a[signal ? 5 : 4];
+  int64_t timeout_ns = -1;
+  if (option & 1) {
+    timeout_ns = 0;
+  } else if (deadline) {
+    const uint64_t now = commpage::absolute_time();
+    if (deadline <= now) {
+      timeout_ns = 0;
+    } else {
+      const unsigned __int128 ns = static_cast<unsigned __int128>(deadline - now) * commpage::kTimebaseNumer /
+                                   commpage::kTimebaseDenom;
+      timeout_ns = ns > INT64_MAX ? -1 : static_cast<int64_t>(ns);
+    }
+  }
+  uint64_t count = a[1];
+  uint64_t kr = ipc::eventlink_wait(static_cast<uint32_t>(a[0]), &count, signal, timeout_ns);
+  return eventlink_result(kr, count);
+}
+
 }  // namespace
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
@@ -1106,6 +1133,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (S_ISREG(st.st_mode) && host_path_is_disk(hp, &rdev)) {
         disk_stat(&st, true, rdev);
         d::stat_from_linux(st, gp<d::stat64_>(a[1]));
+        gp<d::stat64_>(a[1])->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
         return Sys::ok();
       }
       d::apply_guest_mode(st, hp, fd);
@@ -1388,11 +1416,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         memcpy(gp<uint8_t>(a[0]), v, 16);
       }
       if (a[2]) {
-        uint64_t t;
-        asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
-        uint64_t off;
-        memcpy(&off, gp<uint8_t>(vm::kCommpage + 0x88), 8);
-        t += off;
+        uint64_t t = commpage::absolute_time();
         memcpy(gp<uint8_t>(a[2]), &t, 8);
       }
       return Sys::ok(0, 0);
@@ -1613,6 +1637,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_ulock_wait: return do_ulock_wait(static_cast<uint32_t>(a[0]), a[1], a[2], a[3] * 1000);
     case B_ulock_wait2: return do_ulock_wait(static_cast<uint32_t>(a[0]), a[1], a[2], a[3]);
     case B_ulock_wake: return do_ulock_wake(static_cast<uint32_t>(a[0]), a[1]);
+    case B_mach_eventlink_signal: return eventlink_result(ipc::eventlink_signal(static_cast<uint32_t>(a[0])), 0);
+    case B_mach_eventlink_wait_until: return eventlink_wait_trap(a, false);
+    case B_mach_eventlink_signal_wait_until: return eventlink_wait_trap(a, true);
     case B_kdebug_trace64: case B_kdebug_trace: case B_kdebug_trace_string: return Sys::ok();
     case B_kdebug_typefilter: return Sys::fail(d::EINVAL_);
     case B_terminate_with_payload: case B_abort_with_payload: {

@@ -71,35 +71,74 @@ type mapping struct {
 	initp                           uint32
 }
 
-func slideMappings(b []byte) []mapping {
-	off, count := le.Uint32(b[0x138:]), le.Uint32(b[0x13c:])
-	var out []mapping
-	if off == 0 {
-		return nil
+// mappingTable is a cache's mapping table: count entries of entrySize bytes at off.
+// The header's fields are the file's, so the table must be in the file to be read.
+func mappingTable(b []byte, offPos, countPos, entrySize int) (uint32, uint32, error) {
+	if len(b) < countPos+4 {
+		return 0, 0, fmt.Errorf("cache header is too short")
 	}
-	for i := uint32(0); i < count; i++ {
-		p := b[off+i*56:]
-		out = append(out, mapping{addr: le.Uint64(p), size: le.Uint64(p[8:]), foff: le.Uint64(p[16:]),
-			sfoff: le.Uint64(p[24:]), sfsize: le.Uint64(p[32:]), initp: le.Uint32(p[52:])})
+	off, count := le.Uint32(b[offPos:]), le.Uint32(b[countPos:])
+	if uint64(off)+uint64(count)*uint64(entrySize) > uint64(len(b)) {
+		return 0, 0, fmt.Errorf("mapping table out of range: %d entries at %#x in %d bytes", count, off, len(b))
 	}
-	return out
+	return off, count, nil
 }
 
-func plainMappings(b []byte) []mapping {
-	off, count := le.Uint32(b[0x10:]), le.Uint32(b[0x14:])
+// inFile says whether a mapping's contents and slide info are in the cache file b.
+func (m mapping) inFile(b []byte) bool {
+	return m.foff <= uint64(len(b)) && m.size <= uint64(len(b))-m.foff &&
+		(m.sfsize == 0 || (m.sfoff <= uint64(len(b)) && m.sfsize <= uint64(len(b))-m.sfoff))
+}
+
+func slideMappings(b []byte) ([]mapping, error) {
+	off, count, err := mappingTable(b, 0x138, 0x13c, 56)
+	if err != nil || off == 0 {
+		return nil, err
+	}
+	var out []mapping
+	for i := uint32(0); i < count; i++ {
+		p := b[off+i*56:]
+		m := mapping{addr: le.Uint64(p), size: le.Uint64(p[8:]), foff: le.Uint64(p[16:]),
+			sfoff: le.Uint64(p[24:]), sfsize: le.Uint64(p[32:]), initp: le.Uint32(p[52:])}
+		if !m.inFile(b) {
+			return nil, fmt.Errorf("cache mapping %d (at %#x) is out of range", i, m.addr)
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+func plainMappings(b []byte) ([]mapping, error) {
+	off, count, err := mappingTable(b, 0x10, 0x14, 32)
+	if err != nil {
+		return nil, err
+	}
 	var out []mapping
 	for i := uint32(0); i < count; i++ {
 		p := b[off+i*32:]
-		out = append(out, mapping{addr: le.Uint64(p), size: le.Uint64(p[8:]), foff: le.Uint64(p[16:]), initp: le.Uint32(p[28:])})
+		m := mapping{addr: le.Uint64(p), size: le.Uint64(p[8:]), foff: le.Uint64(p[16:]), initp: le.Uint32(p[28:])}
+		if !m.inFile(b) {
+			return nil, fmt.Errorf("cache mapping %d (at %#x) is out of range", i, m.addr)
+		}
+		out = append(out, m)
 	}
-	return out
+	return out, nil
 }
 
 func applySlideV5(b []byte, m mapping) (int, error) {
+	if m.sfoff > uint64(len(b)) {
+		return 0, fmt.Errorf("slide info out of range (mapping at %#x)", m.addr)
+	}
 	s := b[m.sfoff:]
+	if len(s) < 24 {
+		return 0, fmt.Errorf("short slide info (mapping at %#x)", m.addr)
+	}
 	version, pageSize, count := le.Uint32(s), le.Uint32(s[4:]), le.Uint32(s[8:])
 	if version != 5 {
 		return 0, fmt.Errorf("slide info v%d not handled (mapping at %#x)", version, m.addr)
+	}
+	if uint64(count)*2+24 > uint64(len(s)) {
+		return 0, fmt.Errorf("slide info page table out of range (mapping at %#x)", m.addr)
 	}
 	valueAdd := le.Uint64(s[16:])
 	fixed := 0
@@ -110,6 +149,9 @@ func applySlideV5(b []byte, m mapping) (int, error) {
 		}
 		loc := m.foff + uint64(page)*uint64(pageSize) + uint64(start)
 		for {
+			if loc > uint64(len(b)) || uint64(len(b))-loc < 8 {
+				return fixed, fmt.Errorf("rebase chain out of range (mapping at %#x)", m.addr)
+			}
 			raw := le.Uint64(b[loc:])
 			offset := raw & (1<<34 - 1)
 			next := (raw >> 52) & 0x7FF
@@ -355,6 +397,7 @@ func installName(b []byte, cmds [][3]uint64) string {
 // list replaces are kept beside the cache (restoreFile), and ikernel puts them back at load
 // where the GPU's host runs (kernel/loader.cpp).
 var watchCodePatches = []codePatch{
+	// The window server's two (windowServerPatches below counts them).
 	{0x183ACA964, []uint32{0xD503237F}, []uint32{branch(0x183ACA964, 0x183DB7730)}},
 	{0x183E08B14, nil, []uint32{0xD2800000, 0xD65F03C0}},
 	// NanoTimeKit: without a Metal device every face is unavailable (NTKFaceStyleIsAvailable
@@ -452,16 +495,85 @@ func saveReplaced(dir string) error {
 	return writeFileAtomic(path, []byte(out.String()))
 }
 
+// A GPU that draws for the apps but not for the window server (ikernel's `--gpu-not
+// backboardd`: a host that took the device under metal2vulkan's small floor, whose
+// translator refuses the two-plane blends the watch's window server composites with) gets
+// back only the words that are not the window server's: those of restoreFile but the first
+// windowServerPatches patches' of the cache's list, in a file of the same form beside it.
+const appsRestoreFile = "idroid-restore-apps"
+
+const windowServerPatches = 2
+
+// saveAppsRestore writes dir's appsRestoreFile from its restoreFile, where there is one for
+// a cache with a list of its own.
+func saveAppsRestore(dir string) error {
+	b, err := os.ReadFile(filepath.Join(dir, restoreFile))
+	if err != nil {
+		return nil
+	}
+	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	patches, ok := patchesByCache[strings.TrimPrefix(lines[0], "uuid ")]
+	if !ok || !strings.HasPrefix(lines[0], "uuid ") {
+		return nil
+	}
+	server := map[uint64]bool{}
+	for _, p := range patches[:windowServerPatches] {
+		for i := range p.words {
+			server[p.addr+uint64(i)*4] = true
+		}
+	}
+	out := lines[0] + "\n"
+	for _, l := range lines[1:] {
+		var a uint64
+		var w uint32
+		if n, _ := fmt.Sscanf(l, "%x %x", &a, &w); n == 2 && !server[a] {
+			out += l + "\n"
+		}
+	}
+	path := filepath.Join(dir, appsRestoreFile)
+	if old, err := os.ReadFile(path); err == nil && string(old) == out {
+		return nil
+	}
+	return writeFileAtomic(path, []byte(out))
+}
+
+// saveRestoreFiles writes both files for the cache in dir, after its patches were made: a
+// fresh preparation and a later run of the patches alone leave the same two.
+func saveRestoreFiles(dir string) error {
+	if err := saveReplaced(dir); err != nil {
+		return err
+	}
+	return saveAppsRestore(dir)
+}
+
 var activePatches = codePatches
 
+// applyCodePatches makes the code patches in b. The patches that are not made already
+// are all checked before any is made: one that does not fit (a cache they were not made
+// for) leaves the cache as it was, and the words of the ones before it as the firmware's
+// for restoreFile - made half way, they would look made already on the next run, and
+// their words could never be kept for ikernel to put back.
 func applyCodePatches(b []byte) (int, error) {
+	maps, err := plainMappings(b)
+	if err != nil {
+		return 0, err
+	}
+	type located struct {
+		p   *codePatch
+		off uint64
+	}
+	var todo []located
 	done := 0
-	for _, p := range activePatches {
-		for _, m := range plainMappings(b) {
+	for i := range activePatches {
+		p := &activePatches[i]
+		for _, m := range maps {
 			if p.addr < m.addr || p.addr >= m.addr+m.size {
 				continue
 			}
 			off := m.foff + p.addr - m.addr
+			if uint64(len(b))-off < uint64(max(len(p.words), len(p.expect)))*4 {
+				return 0, fmt.Errorf("patch at %#x is out of range", p.addr)
+			}
 			same := true
 			for i, w := range p.words {
 				same = same && le.Uint32(b[off+uint64(i)*4:]) == w
@@ -469,22 +581,25 @@ func applyCodePatches(b []byte) (int, error) {
 			if !same {
 				for i, w := range p.expect {
 					if have := le.Uint32(b[off+uint64(i)*4:]); have != w {
-						return done, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
+						return 0, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
 					}
 				}
-				replaced.Lock()
-				for i, w := range p.words {
-					if replaced.uuid != "" {
-						replaced.words[p.addr+uint64(i)*4] = le.Uint32(b[off+uint64(i)*4:])
-					}
-					le.PutUint32(b[off+uint64(i)*4:], w)
-				}
-				replaced.Unlock()
+				todo = append(todo, located{p, off})
 			}
 			done++
 			break
 		}
 	}
+	replaced.Lock()
+	for _, l := range todo {
+		for i, w := range l.p.words {
+			if replaced.uuid != "" {
+				replaced.words[l.p.addr+uint64(i)*4] = le.Uint32(b[l.off+uint64(i)*4:])
+			}
+			le.PutUint32(b[l.off+uint64(i)*4:], w)
+		}
+	}
+	replaced.Unlock()
 	return done, nil
 }
 
@@ -582,7 +697,7 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	if failure != nil {
 		return failure
 	}
-	return saveReplaced(dir)
+	return saveRestoreFiles(dir)
 }
 
 func prepareCacheFile(path string, o Options) error {
@@ -590,7 +705,11 @@ func prepareCacheFile(path string, o Options) error {
 		if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 			return nil
 		}
-		for _, m := range slideMappings(b) {
+		slide, err := slideMappings(b)
+		if err != nil {
+			return err
+		}
+		for _, m := range slide {
 			if m.sfsize == 0 {
 				continue
 			}
@@ -598,13 +717,17 @@ func prepareCacheFile(path string, o Options) error {
 				return err
 			}
 		}
-		for _, m := range plainMappings(b) {
+		plain, err := plainMappings(b)
+		if err != nil {
+			return err
+		}
+		for _, m := range plain {
 			if m.initp&4 != 0 {
 				rewriteTpidrro(b, m)
 				rewriteCode(b, m, o)
 			}
 		}
-		_, err := applyCodePatches(b)
+		_, err = applyCodePatches(b)
 		return err
 	})
 }
@@ -649,7 +772,7 @@ func patchCache(dir string) error {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
 		}
 	}
-	return saveReplaced(dir)
+	return saveRestoreFiles(dir)
 }
 
 // A watch's root prepared by an older fwprep gets the code patches added since, before a
@@ -657,7 +780,7 @@ func patchCache(dir string) error {
 // once for each version of the list (a patch already made is left). The Data volume is not
 // touched. The phone's roots are left as they are: their list has no patch that a root made
 // by an older fwprep lacks and needs.
-const watchCachePatchVersion = "1\n" // 1: the empty face gallery
+const watchCachePatchVersion = "2\n" // 1: the empty face gallery; 2: appsRestoreFile
 
 func refreshWatchCachePatches(root string) error {
 	if !isWatch(root) {

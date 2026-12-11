@@ -5,6 +5,7 @@
 //   ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... /guest/path [args...]
 #include <cstdint>
 #include <dirent.h>
+#include <signal.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -22,6 +23,7 @@
 #include "signals.h"
 #include "threads.h"
 #include "ipc.h"
+#include "iokit.h"
 #include "shm.h"
 #include "proc.h"
 #include "iokit.h"
@@ -176,6 +178,7 @@ int main(int argc, char** argv) {
   proc::init_first(first_pid);
   memobj::init();
   iosurface::init();
+  iokit::init_input();
   // A GPU device recorded on a host: the accelerator Metal finds answers for it.
   if (gpu_host ? !gpu::use_host(gpu_host) : gpu_record && !gpu::use_record(gpu_record)) exit(2);
   vm::reserve_all();

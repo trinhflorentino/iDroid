@@ -16,25 +16,36 @@ causes, all fixed in [v0.2](https://github.com/tiann/iDroid/releases/tag/v0.2):
 **Uninstall v0.1 first**, then install the latest release and let it download and prepare the
 firmware again: a system v0.1 prepared does not get the fixes.
 
-## Fixed after v0.3, not yet released
+## Fixed in v0.5
 
-These are fixed on `main` but not in [v0.3](https://github.com/tiann/iDroid/releases/tag/v0.3);
-they come with the next release, and need no new issue:
+Seen on v0.4 and fixed in [v0.5](https://github.com/tiann/iDroid/releases/tag/v0.5), which installs
+over it and keeps the iOS system; these need no new issue:
 
-- **Settings freezes when opened** (no scrolling, no row answers, for 30 seconds to 2 minutes, then
-  it recovers): #123, fixed by #131.
-- **The Adreno 740 (Snapdragon 8 Gen 2) fails the GPU check**, so iOS draws on the processor: fixed
-  by #125, which draws through Mesa's Turnip.
-- **iOS shows no battery level**: #88, fixed by #107.
-- **Black squares or speckle at rounded corners** on the Adreno 750 (Snapdragon 8 Gen 3): fixed by
-  #85. Glitches still there on the next release go to #261.
-- **A phone with a 5.10 kernel and pointer authentication is refused by the guide**: #237 probes
-  the kernel's PAC key control instead of asking for Linux 5.13.
+- **Safari's page stays black or white, or freezes after its first frame**, while Safari's own bar
+  still answers: `com.apple.WebKit.GPU` aborted on a `TwoPlaneBlend` pipeline the GPU host refused
+  (#113, #294). #152 draws those blends in the shader.
+- **The boot stays on the Apple logo**, every Control widget trapping: #342, fixed by #356.
+- **The screen freezes a second after the Home Screen shows** on the Adreno 740, with the phone
+  getting hot: #367, fixed by #396.
+- **No sound from music, videos or ringtones**: #491.
+- **An IPA whose `Info.plist` is an XML property list is refused** as having no bundle identifier:
+  #208, fixed by #336.
+- **Flutter apps open to a black screen**: #341.
 
-Still open in v0.3 and on `main`:
+The rest of what v0.5 fixed and brought (haptics, the motion sensors, Home from Android's Back) is
+in [its notes](https://github.com/tiann/iDroid/releases/tag/v0.5).
 
+Still open in v0.5 and on `main`:
+
+- **iOS shows Wi-Fi off and no cellular service.** iOS reaches the Internet through Android's
+  connection whatever these show (#96): try a page in Safari. iOS has no cellular modem; showing
+  Android's Wi-Fi in iOS is #235.
 - **No network in some apps, or in all of iOS**: #210.
-- **Android's navigation gestures or keys get in the way of iOS's** (Home, Back): #87.
+- **Photos draws a photo black at full size** (its thumbnail draws): #193.
+- **Android's navigation gestures get in the way of iOS's** swipe up from the bottom and its
+  swipes down from the top: #87. For the Home Screen, v0.5 takes a Back gesture from the right
+  edge of the screen, or the Back button. A swipe an iOS app takes from the right edge itself
+  (Safari's forward) does not reach it for that.
 
 ## How long it takes
 
@@ -63,7 +74,7 @@ Processors without `paca`/`pacg` (such as the Dimensity 9500): #68 removed that 
 | GPU | State |
 | --- | --- |
 | Adreno | Mostly supported: the test phone has an Adreno 840, and the first-boot problem on the 750, 825, 829 and 830 is fixed in v0.2. The Adreno 740 (Snapdragon 8 Gen 2), whose Qualcomm driver is below the floor, draws through Mesa's Turnip, which the package carries ([docs/gpu/adreno-740-turnip.md](docs/gpu/adreno-740-turnip.md)). Some models fail the GPU check (the Snapdragon 7 Gen 4's, #61). |
-| Mali | Supported where the driver clears the runtime's floor (tested on Mali-G715 / Pixel 9a and Mali-G2 Ultra NX / Dimensity 9600 Pro, Vulkan 1.4). `gpu/patches/metal2vulkan.patch` also adds `shaderInt64` -> `uvec2` lowering, GPU-synchronized `!nullDescriptor` occupancy fallback, optional `logicOp`/`dualSrcBlend`/`shaderOutputLayer`/`shaderOutputViewportIndex`, and 512-thread compute workgroup floor limits targeting Mali-G68 `r38p1` (Samsung Galaxy M35 5G / Exynos 1380) and Mali GPUs without `VK_EXT_robustness2::nullDescriptor` (physical Galaxy M35 5G on-device testing pending; #28, #103). |
+| Mali | Supported where the driver clears the runtime's floor (tested on Mali-G715 / Pixel 9a and Pixel 9 Pro XL, and Mali-G2 Ultra NX / Dimensity 9600 Pro, Vulkan 1.4, and on Mali-G68 `r38p1` / Galaxy M35 5G, Vulkan 1.3, through `gpu/patches/metal2vulkan/0023`: `shaderInt64` lowered to `uvec2`, a GPU-synchronized `!nullDescriptor` fallback, optional `logicOp`/`dualSrcBlend`/`shaderOutputLayer`/`shaderOutputViewportIndex`, 512-thread workgroups); other Mali GPUs without `VK_EXT_robustness2::nullDescriptor` (e.g. Mali-G720, Mali-G925) or `logicOp`/`dualSrcBlend` remain tracked in #28 (#103). |
 | PowerVR | Not yet, as above. Tracked in #16. |
 
 That is the case when the guide's "Graphics" item says the GPU cannot draw for iOS. To ask for a

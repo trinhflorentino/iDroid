@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+services:
+  idroid:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    platform: linux/arm64
+    init: true
+    security_opt:
+      - seccomp=unconfined
+    ports:
+      # Bound to host loopback by default. Set IDROID_BIND_HOST=0.0.0.0 to expose on the network.
+      - "${IDROID_BIND_HOST:-127.0.0.1}:8080:8080"     # Interactive web viewer
+      - "${IDROID_BIND_HOST:-127.0.0.1}:27042:27042"   # Raw panel link (tools/panel.py)
+      - "${IDROID_BIND_HOST:-127.0.0.1}:27043:27043"   # Raw audio link (requires mounted iDroidAudio.driver)
+    environment:
+      IDROID_DEVICE: "${IDROID_DEVICE:-iPhone14,7}"
+      IDROID_PANEL_BIND: "0.0.0.0"
+      IDROID_WEB_PORT: "8080"
+      IDROID_KEEP_FIRMWARE: "${IDROID_KEEP_FIRMWARE:-0}"
+      IDROID_ARGS: "${IDROID_ARGS:-}"
+    volumes:
+      - idroid-data:/data
+      # Optional macOS/Xcode-built guest components (see Dockerfile for details):
+      # - ./build/guest-dns/idroid-dns:/opt/idroid/guest/idroid-dns:ro
+      # - ./build/guest-audio/iDroidAudio.driver:/opt/idroid/guest/iDroidAudio.driver:ro
+      # - ./build/guest-installer/idroid-installd:/opt/idroid/guest/idroid-installd:ro
+
+volumes:
+  idroid-data:

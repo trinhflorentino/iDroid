@@ -9,6 +9,7 @@
 #include <cstring>
 #include <ctime>
 
+#include "commpage.h"
 #include "darwin.h"
 #include "identity.h"
 #include "log.h"
@@ -136,7 +137,7 @@ const Entry kEntries[] = {
     {"hw.l1icachesize", {0}, [] { return i64(131072); }},
     {"hw.l1dcachesize", {0}, [] { return i64(65536); }},
     {"hw.l2cachesize", {0}, [] { return i64(4194304); }},
-    {"hw.tbfrequency", {0}, [] { uint64_t f; asm volatile("mrs %0, cntfrq_el0" : "=r"(f)); return i64(static_cast<int64_t>(f)); }},
+    {"hw.tbfrequency", {0}, [] { return i64(commpage::kFrequency); }},
     {"hw.pagesize32", {0}, [] { return i64(16384); }},
     {"hw.targettype", {0}, [] { return str(identity::get().target_type); }},
     {"hw.product", {0}, [] { return str(identity::get().machine); }},

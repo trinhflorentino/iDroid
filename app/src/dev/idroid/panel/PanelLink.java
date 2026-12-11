@@ -17,9 +17,10 @@ import java.util.concurrent.LinkedBlockingQueue;
  * samples (MotionSensors) go out. Reconnects for as long as it runs.
  */
 final class PanelLink {
+    /** The port a system serves the link on unless another program has it (Kernel.panelPort). */
     static final int PORT = 27042;
     private static final int FRAME = 0x42464449;  // 'IDFB'
-    private static final int POWER = 0x57504449;  // 'IDPW'
+    static final int POWER = 0x57504449;  // 'IDPW': also the first thing a server sends
     private static final int TOUCH = 0x43544449;  // 'IDTC'
     private static final int KEY = 0x594B4449;    // 'IDKY'
     private static final int WHEEL = 0x52434449;  // 'IDCR'
@@ -49,8 +50,11 @@ final class PanelLink {
     private MotionSensors sensors;
     private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>();
     private volatile boolean running = true;
+    private boolean started;
+    private int port = PORT;
     private volatile Socket socket;
     private long touchTime;  // the time the server has for the touches and samples that follow
+    private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
     private Thread reader, writer;
 
     PanelLink(Listener listener, android.content.Context context) {
@@ -58,7 +62,10 @@ final class PanelLink {
         this.context = context;
     }
 
-    void start() {
+    synchronized void start(int port) {
+        if (!running || started || port <= 0) return;
+        this.port = port;
+        started = true;
         sensors = new MotionSensors(context, this);
         reader = new Thread(this::readLoop, "panel-link-in");
         writer = new Thread(this::writeLoop, "panel-link-out");
@@ -67,14 +74,22 @@ final class PanelLink {
     }
 
     void stop() {
-        running = false;
-        Socket s = socket;
+        Socket s;
+        Thread r, w;
+        MotionSensors ms;
+        synchronized (this) {
+            running = false;
+            s = socket;
+            r = reader;
+            w = writer;
+            ms = sensors;
+        }
         if (s != null) {
             try { s.close(); } catch (IOException ignored) { }
         }
-        reader.interrupt();
-        writer.interrupt();
-        sensors.quit();
+        if (r != null) r.interrupt();
+        if (w != null) w.interrupt();
+        if (ms != null) ms.quit();
     }
 
     /**
@@ -118,6 +133,16 @@ final class PanelLink {
         send(packet(KEY).putInt(0x0C).putInt(usage).putInt(down ? 1 : 0).putInt(0));
     }
 
+    /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
+    void ringer(boolean ring) {
+        ringer = ring;
+        sendRinger();
+    }
+
+    private void sendRinger() {  // the telephony page's Ringer key, down at ring
+        send(packet(KEY).putInt(0x0B).putInt(0x2E).putInt(ringer ? 1 : 0).putInt(0));
+    }
+
     /** A wheel's turn (a watch's Digital Crown), in a scroll event's units: positive scrolls down. */
     void wheel(float turn) {
         send(packet(WHEEL).putFloat(turn).putInt(0).putInt(0).putInt(0));
@@ -135,17 +160,21 @@ final class PanelLink {
         ByteBuffer pixels = null;
         byte[] header = new byte[16];
         while (running) {
+            boolean notified = false;
             try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
+                s.connect(new InetSocketAddress("127.0.0.1", port), 1000);
                 s.setTcpNoDelay(true);
                 synchronized (this) {  // a new server has no time for the touches yet
+                    if (!running) break;
                     outgoing.clear();
                     touchTime = 0;
                     socket = s;
                 }
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
+                sendRinger();
                 listener.onConnection(this, true);
+                notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 while (running) {
                     in.readFully(header);
@@ -170,10 +199,10 @@ final class PanelLink {
                 // Not running yet, or gone: try again.
             } finally {
                 sensors.off();
-                if (socket != null) {
+                synchronized (this) {
                     socket = null;
-                    listener.onConnection(this, false);
                 }
+                if (notified) listener.onConnection(this, false);
             }
             try {
                 Thread.sleep(500);

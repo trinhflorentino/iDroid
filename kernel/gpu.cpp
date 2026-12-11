@@ -475,12 +475,15 @@ void keep_from(const char* program) {
   if (g_nkept < kMaxKept) snprintf(g_kept[g_nkept++], sizeof g_kept[0], "%s", program);
 }
 
+bool kept_from(const char* program) {
+  for (int i = 0; i < g_nkept; ++i)
+    if (strcmp(g_kept[i], program) == 0) return true;
+  return false;
+}
+
 bool kept_from_here() {
   const char* base = strrchr(g_exe_path, '/');
-  base = base ? base + 1 : g_exe_path;
-  for (int i = 0; i < g_nkept; ++i)
-    if (strcmp(g_kept[i], base) == 0) return true;
-  return false;
+  return kept_from(base ? base + 1 : g_exe_path);
 }
 
 int32_t open(uint32_t type) {

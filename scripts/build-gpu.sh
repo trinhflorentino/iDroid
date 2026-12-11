@@ -87,7 +87,7 @@ build_bundle() {
     wait
     sort "$OBJ/status.txt" | grep FAIL || true
     echo "compiled: $(grep -c '^ok' "$OBJ/status.txt") ok, $(grep -c '^FAIL' "$OBJ/status.txt" || true) failed (logs in $OBJ)"
-    ! grep -q '^FAIL' "$OBJ/status.txt"
+    ! grep -q '^FAIL' "$OBJ/status.txt" || exit 1
 
     # IOGPU, private (no SDK has it): the device class's superclass is a link-time
     # dependency, bound two-level so dyld loads IOGPU with the bundle; compat's stub names it.
@@ -233,6 +233,12 @@ turnip_notices() {
 # Turnip, Mesa's Vulkan driver for the Adreno, as an Android HAL module (what the system's loader
 # loads, here through libadrenotools) on KGSL, Qualcomm's kernel driver, the one Android
 # kernels have.
+# Built with -Dandroid-strict=false. By default Mesa on Android only advertises the KHR
+# extensions that the targeted Android release (platform-sdk-version) knows about. That rule is
+# for a system driver; this one is only ever loaded by gpu-host. With the filter on, Turnip hid
+# VK_KHR_maintenance8, metal2vulkan fell back to a 256-way switch for every texture sample at a
+# computed offset, and Mesa's compiler never finished cameracaptured's kernels, which froze the
+# screen (docs/gpu/adreno-740-turnip.md).
 build_turnip() {
     local M=$GPU_OUT/mesa
     mkdir -p "$M"
@@ -257,7 +263,10 @@ CROSS
         --cross-file "$M/cross.txt" -Dbuildtype=release -Db_ndebug=true -Dplatforms=android \
         -Dplatform-sdk-version=33 -Dandroid-stub=true -Dandroid-libbacktrace=disabled \
         -Dgallium-drivers= -Dvideo-codecs= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl \
-        -Degl=disabled -Dzstd=disabled
+        -Degl=disabled -Dzstd=disabled -Dandroid-strict=false
+    # Setup is skipped for a build directory that exists, and one from before this option was
+    # added still has the filter: set the option there too.
+    logged "$M/configure.log" meson configure "$M/build" -Dandroid-strict=false
     logged "$M/ninja.log" ninja -C "$M/build" src/freedreno/vulkan/libvulkan_freedreno.so
     "$NDK_BIN/llvm-strip" -o "$1/libvulkan_freedreno.so" "$M/build/src/freedreno/vulkan/libvulkan_freedreno.so"
 }

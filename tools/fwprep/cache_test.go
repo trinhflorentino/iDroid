@@ -4,6 +4,9 @@ package main
 
 import (
 	"encoding/binary"
+	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -249,5 +252,165 @@ func TestRewriteCodePacga(t *testing.T) {
 		if got := words(b, m.foff+0x1004, m.foff+0x2000); !slices.Equal(got, want) {
 			t.Errorf("%+v: got %#08x, want %#08x", o, got, want)
 		}
+	}
+}
+
+// A cache file's header fields are the file's: a mapping table, a mapping or a
+// rebase chain past its end is an error naming the file, not a slice-bounds panic
+// (or a silently accepted mapping).
+func TestMalformedCacheHeader(t *testing.T) {
+	build := func(mutate func(b []byte)) []byte {
+		b := make([]byte, 0x200)
+		copy(b, "dyld_v1  arm64e")
+		mutate(b)
+		return b
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(b []byte)
+	}{
+		{"slide mapping table", func(b []byte) {
+			le.PutUint32(b[0x138:], 0x10000)
+			le.PutUint32(b[0x13c:], 1)
+		}},
+		{"plain mapping table", func(b []byte) {
+			le.PutUint32(b[0x10:], 0x10000)
+			le.PutUint32(b[0x14:], 1)
+		}},
+		{"mapping out of the file", func(b []byte) {
+			le.PutUint32(b[0x10:], 0x40)
+			le.PutUint32(b[0x14:], 1)
+			le.PutUint64(b[0x40+8:], 0x1000)  // size
+			le.PutUint64(b[0x40+16:], 0x1000) // file offset
+		}},
+		{"slide info out of the file", func(b []byte) {
+			le.PutUint32(b[0x138:], 0x40)
+			le.PutUint32(b[0x13c:], 1)
+			le.PutUint64(b[0x40+24:], 0x2000) // slide info offset
+			le.PutUint64(b[0x40+32:], 0x100)  // slide info size
+		}},
+		{"rebase chain out of the file", func(b []byte) {
+			le.PutUint32(b[0x138:], 0x80)
+			le.PutUint32(b[0x13c:], 1)
+			le.PutUint64(b[0x80+8:], 0x100)   // mapping size
+			le.PutUint64(b[0x80+24:], 0x180)  // slide info offset
+			le.PutUint64(b[0x80+32:], 0x40)   // slide info size
+			le.PutUint32(b[0x180:], 5)        // version
+			le.PutUint32(b[0x180+4:], 0x1000) // page size
+			le.PutUint32(b[0x180+8:], 1)      // pages
+			le.PutUint16(b[0x180+24:], 0x1F8) // a chain entry with 8 bytes...
+			le.PutUint64(b[0x1F8:], 1<<52)    // ...whose next is 8 bytes past the file
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "dyld_shared_cache_arm64e")
+			if err := os.WriteFile(path, build(tc.mutate), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			err := func() (err error) {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("prepareCacheFile panicked: %v", r)
+					}
+				}()
+				return prepareCacheFile(path, Options{})
+			}()
+			if err == nil {
+				t.Fatal("malformed cache accepted")
+			}
+		})
+	}
+}
+
+// patchCacheFile is a cache file with the two mappings the patches below live in, and
+// the firmware's words at each patch's address; the second mapping is secondSize bytes.
+func patchCacheFile(secondSize uint64) []byte {
+	b := make([]byte, 0x2000+secondSize)
+	copy(b, "dyld_v1  arm64e")
+	tbl := uint64(0x40)
+	le.PutUint32(b[0x10:], uint32(tbl))
+	le.PutUint32(b[0x14:], 2)
+	for i, m := range []mapping{
+		{addr: 0x10000, size: 0x1000, foff: 0x1000},
+		{addr: 0x20000, size: secondSize, foff: 0x2000},
+	} {
+		p := b[tbl+uint64(i)*32:]
+		le.PutUint64(p, m.addr)
+		le.PutUint64(p[8:], m.size)
+		le.PutUint64(p[16:], m.foff)
+	}
+	le.PutUint32(b[0x1040:], 0x11111111)
+	le.PutUint32(b[0x2040:], 0x22222222)
+	if secondSize >= 0x48 {
+		le.PutUint32(b[0x2044:], 0x33333333)
+	}
+	return b
+}
+
+func TestApplyCodePatches(t *testing.T) {
+	old := activePatches
+	activePatches = []codePatch{
+		{addr: 0x10040, expect: []uint32{0x11111111}, words: []uint32{0xAAAAAAAA}},
+		{addr: 0x20040, expect: []uint32{0x22222222, 0x33333333}, words: []uint32{0xBBBBBBBB, 0xCCCCCCCC}},
+	}
+	defer func() { activePatches = old }()
+	reset := func(uuid string) {
+		replaced.Lock()
+		replaced.uuid, replaced.words = uuid, map[uint64]uint32{}
+		replaced.Unlock()
+	}
+
+	reset("")
+	b := patchCacheFile(0x48)
+	if n, err := applyCodePatches(b); n != 2 || err != nil {
+		t.Fatalf("made %d patches, %v, want 2", n, err)
+	}
+	if got, want := words(b, 0x1040, 0x2040, 0x2044), []uint32{0xAAAAAAAA, 0xBBBBBBBB, 0xCCCCCCCC}; !slices.Equal(got, want) {
+		t.Errorf("got %#08x, want %#08x", got, want)
+	}
+	if n, err := applyCodePatches(b); n != 2 || err != nil {
+		t.Errorf("a second run: %d, %v", n, err)
+	}
+
+	// A patch that does not fit in the file: the ones before it are not made either, and
+	// no word of them is recorded to restore (the next run would find them made already).
+	reset("5d2c3c24243038ad87c8de1e45cab89c")
+	b = patchCacheFile(0x44)
+	if _, err := applyCodePatches(b); err == nil {
+		t.Fatal("a patch past the end of the file was made")
+	}
+	if got := le.Uint32(b[0x1040:]); got != 0x11111111 {
+		t.Errorf("the first patch was made before the second failed: %#08x", got)
+	}
+	replaced.Lock()
+	n := len(replaced.words)
+	replaced.Unlock()
+	if n != 0 {
+		t.Errorf("%d words of a failed run would be restored", n)
+	}
+
+	// A patch whose expect is not there: nothing is made.
+	reset("")
+	b = patchCacheFile(0x48)
+	le.PutUint32(b[0x2044:], 0x44444444)
+	if _, err := applyCodePatches(b); err == nil {
+		t.Fatal("a patch whose expect is not there was made")
+	}
+	if got := le.Uint32(b[0x1040:]); got != 0x11111111 {
+		t.Errorf("the first patch was made before the second failed: %#08x", got)
+	}
+
+	// What a cache with a list of its own replaced, for ikernel to put back for a GPU.
+	reset("5d2c3c24243038ad87c8de1e45cab89c")
+	b = patchCacheFile(0x48)
+	if _, err := applyCodePatches(b); err != nil {
+		t.Fatal(err)
+	}
+	replaced.Lock()
+	got := replaced.words
+	replaced.Unlock()
+	want := map[uint64]uint32{0x10040: 0x11111111, 0x20040: 0x22222222, 0x20044: 0x33333333}
+	if !maps.Equal(got, want) {
+		t.Errorf("restore words %#x, want %#x", got, want)
 	}
 }

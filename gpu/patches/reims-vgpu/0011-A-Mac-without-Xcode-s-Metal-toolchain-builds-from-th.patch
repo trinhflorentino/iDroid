@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: suiyuan <69583108+FollowVocal@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 09:58:10 +0800
+Subject: [PATCH] A Mac without Xcode's Metal toolchain builds from the
+ committed metallibs
+
+reims-vgpu-vulkan's build.rs compiles its .metal sources with `xcrun -sdk macosx metal` on a
+Mac. With RVG_COMMITTED_METALLIBS=1 a Mac takes the committed metallibs as a Linux host does,
+checked against the digests of their sources, and watches nothing of Xcode's (whose paths are
+new on each CI runner and built the library again every run).
+
+iDroid: 6cbc991 (#101) 57ef88b (#329)
+Upstream-Status: Pending
+Signed-off-by: suiyuan <69583108+FollowVocal@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/reims-vgpu-vulkan/build.rs | 79 ++++++++++++++++++++++++++++++-
+ 1 file changed, 77 insertions(+), 2 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/build.rs b/crates/reims-vgpu-vulkan/build.rs
+index 9ea16b9d2fb80b856049b9919a3f3d7295e0eb3b..0fd777f6ecd1ca5746d8cc03d9b8f1a34f593a2f 100644
+--- a/crates/reims-vgpu-vulkan/build.rs
++++ b/crates/reims-vgpu-vulkan/build.rs
+@@ -239,8 +239,55 @@ fn main() -> Result<(), String> {
+     }
+     write_record(&steps, &out.join(RECORD))?;
+     let dir = std::env::var_os("RVG_METALLIB_DIR");
+-    if !cfg!(target_os = "macos") {
+-        let dir = dir.map_or_else(|| manifest.join(COMMITTED), PathBuf::from);
++    // iDroid: a Mac without Apple's Metal compiler takes the committed metallibs as any other host
++    // does, whose record `copy_checked` holds to these sources, and `RVG_COMMITTED_METALLIBS` asks
++    // for them by hand on a Mac that has one. An export is a build of Apple's compiler for the
++    // record's sake, so neither answers it: the exporter would otherwise report success with
++    // nothing written.
++    println!("cargo:rerun-if-env-changed=RVG_COMMITTED_METALLIBS");
++    let exporting = std::env::var_os("RVG_METALLIB_EXPORT").is_some();
++    // The variable is the opt-in and nothing else: set, it takes the committed metallibs whether
++    // or not a compiler is installed here, which a Mac that has both is told.
++    let opted_in = std::env::var_os("RVG_COMMITTED_METALLIBS").is_some() && !exporting;
++    // Opted in, nothing of this Mac's Xcode decides what is built, so none of it is watched: a
++    // kept target directory then stays fresh on another machine, where the compiler's path (a
++    // mount of its own since Xcode 26) or its time is another and would build the crate again.
++    if cfg!(target_os = "macos") && !opted_in {
++        println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
++        // The compiler a Mac would run is what this script decides from, and its own file is the
++        // one path that names it without walking the Xcode tree: a selection that moves to an Xcode
++        // elsewhere shows up as a compiler path that is not there. The link `xcode-select` records
++        // the selection in would catch it too, and is deliberately not watched: it is a symlink into
++        // the tree, so cargo would scan every Xcode on every incremental build.
++        for path in ["/usr/bin/xcrun", "/usr/bin/xcode-select"] {
++            println!("cargo:rerun-if-changed={path}");
++        }
++        if let Some(compiler) = metal_compiler_path() {
++            println!("cargo:rerun-if-changed={}", compiler.display());
++        }
++    }
++    if !cfg!(target_os = "macos") || opted_in {
++        // `RVG_METALLIB_DIR` is a host's own directory and stays one wherever it is set; a Mac
++        // never reads it (its builds compile), so on the opt-in path the committed set is the
++        // subject, which is what the variable names.
++        let dir = match dir {
++            Some(dir) if !cfg!(target_os = "macos") => PathBuf::from(dir),
++            _ => manifest.join(COMMITTED),
++        };
++        // The diagnostic names the directory the build actually took, since more than one can be
++        // named: the variable's, this crate's committed set, or a Mac's, which is the committed
++        // one even where `RVG_METALLIB_DIR` is set.
++        if opted_in {
++            println!(
++                "cargo:warning=RVG_COMMITTED_METALLIBS takes the metallibs in {}{}",
++                dir.display(),
++                if cfg!(target_os = "macos") && have_metal_toolchain() {
++                    ", though this Mac's Xcode has a compiler that runs"
++                } else {
++                    ""
++                }
++            );
++        }
+         return copy_checked(&steps, &dir, &out);
+     }
+     if dir.is_some() {
+@@ -482,6 +529,34 @@ fn xcrun_stdin(tool: &[&str], input: &Path, output: &Path) -> Result<(), String>
+ }
+ 
+ /// Runs `xcrun -sdk macosx <tool...> <input> -o <output>`, failing on a non-zero exit.
++/// The path `xcrun -sdk macosx --find metal` names, where there is one: the compiler the
++/// compiled-by-Apple path would run, watched so a cached build cannot outlive it.
++fn metal_compiler_path() -> Option<PathBuf> {
++    let out = Command::new("xcrun")
++        .args(["--sdk", "macosx", "--find", "metal"])
++        .stderr(std::process::Stdio::null())
++        .output()
++        .ok()?;
++    if !out.status.success() {
++        return None;
++    }
++    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
++    (!path.is_empty()).then(|| PathBuf::from(path))
++}
++
++/// Whether Apple's Metal compiler is installed *and runs*: `--find` alone names a path that a
++/// broken or half-selected toolchain also has, and the compiled-by-Apple path would then fail
++/// somewhere less legible than here. `metal --version` is the check; stderr is silent either way.
++fn have_metal_toolchain() -> bool {
++    Command::new("xcrun")
++        .args(["--sdk", "macosx", "metal", "--version"])
++        .stdout(std::process::Stdio::null())
++        .stderr(std::process::Stdio::null())
++        .status()
++        .map(|status| status.success())
++        .unwrap_or(false)
++}
++
+ fn xcrun(tool: &[&str], input: &Path, output: &Path) -> Result<(), String> {
+     let mut cmd = Command::new("xcrun");
+     cmd.args(["-sdk", "macosx"])

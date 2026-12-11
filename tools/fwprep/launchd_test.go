@@ -111,9 +111,10 @@ func TestDNSJob(t *testing.T) {
 }
 
 // `fwprep job` on a root an older fwprep pruned, stamped or not: chronod and the posters come
-// back, without a firmware install.
+// back, without a firmware install. v7 is the stamp an installed root carries today, the one
+// the eager chronod job has to reach.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", ""} {
 		repruneOldRoot(t, stamp)
 	}
 }
@@ -183,8 +184,8 @@ func repruneOldRoot(t *testing.T, stamp string) {
 		t.Fatal(err)
 	}
 	job, ok := doc["LaunchDaemons"].(map[string]any)[chronodKey].(map[string]any)
-	if !ok || job["RunAtLoad"] != nil || job["MachServices"] == nil {
-		t.Errorf("chronod job = %#v, want on demand", job)
+	if !ok || job["RunAtLoad"] != true || job["MachServices"] == nil {
+		t.Errorf("chronod job = %#v, want its RunAtLoad kept and its Mach service", job)
 	}
 	if doc["LaunchDaemons"].(map[string]any)[installerJobKey] == nil {
 		t.Error("installer job missing")
@@ -347,6 +348,71 @@ func TestReplacedWordsAreKeptBesideTheCache(t *testing.T) {
 	}
 	if got, want := read(), "uuid bb\n1000 00000044\n"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// The second file has the replaced words that are not the window server's, for a GPU that
+// draws for the apps alone; a cache without a list of its own, or without the first file,
+// gets none.
+func TestTheAppsRestoreFileLeavesOutTheWindowServer(t *testing.T) {
+	dir := t.TempDir()
+	read := func() string {
+		b, _ := os.ReadFile(filepath.Join(dir, appsRestoreFile))
+		return string(b)
+	}
+	if err := saveAppsRestore(dir); err != nil || read() != "" {
+		t.Fatalf("without the first file: %v, %q", err, read())
+	}
+	const uuid = "uuid 5d2c3c24243038ad87c8de1e45cab89c\n"
+	all := uuid + "183aca964 00000001\n183e08b14 00000002\n183e08b18 00000003\n1c3c03cfc 00000004\n"
+	if err := os.WriteFile(filepath.Join(dir, restoreFile), []byte(all), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAppsRestore(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(), uuid+"1c3c03cfc 00000004\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	other := t.TempDir()
+	if err := os.WriteFile(filepath.Join(other, restoreFile), []byte("uuid aa\n1000 00000011\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAppsRestore(other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(other, appsRestoreFile)); err == nil {
+		t.Fatal("a cache without a list of its own got the second file")
+	}
+}
+
+// What a fresh preparation and a run of the patches alone both end with: the words this run
+// replaced go to the first file, and the second is made from it in the same step.
+func TestBothRestoreFilesAreWrittenTogether(t *testing.T) {
+	const uuid = "5d2c3c24243038ad87c8de1e45cab89c"
+	if _, ok := patchesByCache[uuid]; !ok {
+		t.Fatalf("no patches listed for %s", uuid)
+	}
+	replaced.Lock()
+	oldUUID, oldWords := replaced.uuid, replaced.words
+	replaced.uuid, replaced.words = uuid, map[uint64]uint32{0x183aca964: 1, 0x1c3c03cfc: 4}
+	replaced.Unlock()
+	defer func() {
+		replaced.Lock()
+		replaced.uuid, replaced.words = oldUUID, oldWords
+		replaced.Unlock()
+	}()
+	dir := t.TempDir()
+	if err := saveRestoreFiles(dir); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := os.ReadFile(filepath.Join(dir, restoreFile))
+	if got, want := string(first), "uuid "+uuid+"\n183aca964 00000001\n1c3c03cfc 00000004\n"; got != want {
+		t.Fatalf("the first file: got %q, want %q", got, want)
+	}
+	second, _ := os.ReadFile(filepath.Join(dir, appsRestoreFile))
+	if got, want := string(second), "uuid "+uuid+"\n1c3c03cfc 00000004\n"; got != want {
+		t.Fatalf("the second file: got %q, want %q", got, want)
 	}
 }
 

@@ -17,8 +17,11 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #ifdef __aarch64__
 #include <arm_neon.h>
 #endif
@@ -309,21 +312,35 @@ void* serve_client(void* arg) {
   return nullptr;
 }
 
+in_addr_t panel_bind_addr(const char** label) {
+  const char* env = getenv("IDROID_PANEL_BIND");
+  if (env && *env) {
+    in_addr a{};
+    if (inet_pton(AF_INET, env, &a) == 1) {
+      if (label) *label = env;
+      return a.s_addr;
+    }
+  }
+  if (label) *label = "127.0.0.1";
+  return htonl(INADDR_LOOPBACK);
+}
+
 void* listen_main(void*) {
   int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
   int one = 1;
   setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  const char* bind_label = "127.0.0.1";
   sockaddr_in sa{};
   sa.sin_family = AF_INET;
   sa.sin_port = htons(static_cast<uint16_t>(g_port));
-  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  sa.sin_addr.s_addr = panel_bind_addr(&bind_label);
   if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 4) != 0) {
     // Another process has the panel (a second framebuffer client), or no network.
-    logf("ikernel: panel link: cannot listen on 127.0.0.1:%d: errno %d", g_port, errno);
+    logf("ikernel: panel link: cannot listen on %s:%d: errno %d", bind_label, g_port, errno);
     if (ls >= 0) close(ls);
     return nullptr;
   }
-  logf("ikernel: panel link on 127.0.0.1:%d", g_port);
+  logf("ikernel: panel link on %s:%d", bind_label, g_port);
   while (true) {
     int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) {
@@ -423,16 +440,17 @@ void* audio_main(void* arg) {
     ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     int one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    const char* bind_label = "127.0.0.1";
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
     sa.sin_port = htons(static_cast<uint16_t>(g_port + 1));
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_addr.s_addr = panel_bind_addr(&bind_label);
     if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
-      logf("ikernel: audio link: cannot listen on 127.0.0.1:%d: errno %d", g_port + 1, errno);
+      logf("ikernel: audio link: cannot listen on %s:%d: errno %d", bind_label, g_port + 1, errno);
       if (ls >= 0) close(ls);
       ls = -1;
     } else {
-      logf("ikernel: audio link on 127.0.0.1:%d", g_port + 1);
+      logf("ikernel: audio link on %s:%d", bind_label, g_port + 1);
     }
   }
   uint32_t format[4] = {};      // the driver's first record; format[0] == 0: not seen yet

@@ -2,6 +2,7 @@
 
 #include "path.h"
 
+#include <cstdio>
 #include <cstdlib>
 
 #include <cstring>
@@ -104,8 +105,17 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     bool last = true;
     for (size_t k = end; pending[k]; ++k)
       if (pending[k] != '/') { last = false; break; }
-    if (n == 1 && pending[pos] == '.') { pos = end; continue; }
-    if (n == 2 && pending[pos] == '.' && pending[pos + 1] == '.') { pop(out, &olen); pos = end; continue; }
+    // "." and ".." are entries of a directory: what they follow has to be one. A file
+    // before them is ENOTDIR, as XNU's namei answers, and one that is not there ENOENT.
+    if ((n == 1 && pending[pos] == '.') || (n == 2 && pending[pos] == '.' && pending[pos + 1] == '.')) {
+      if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
+      struct stat st;
+      if (lstat(tmp, &st) != 0) return darwin::err(errno);
+      if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
+      if (n == 2) pop(out, &olen);
+      pos = end;
+      continue;
+    }
     size_t saved = olen;
     if (!append(out, &olen, pending + pos, n)) return darwin::ENAMETOOLONG_;
     pos = end;

@@ -2,7 +2,7 @@
 
 This note documents the root cause and fix for the hardware-rendering corruption (coloured
 speckle on Today View widget corners and noise/gold dashes on App Library folder pods)
-tracked from commit `9de2994` and resolved in `gpu/patches/metal2vulkan.patch`.
+tracked from commit `9de2994` and resolved in `gpu/patches/metal2vulkan`.
 
 ## Background
 
@@ -29,7 +29,7 @@ Library.
 The ~73,662 differing pixels were not one bug, but four distinct issues stacked on top of
 each other:
 
-| # | Root cause | Fix in `gpu/patches/metal2vulkan.patch` | Necessity |
+| # | Root cause | Fix in `gpu/patches/metal2vulkan` | Necessity |
 | --- | --- | --- | --- |
 | 1 | Metal/Apple GPUs return zero when reading a `DontCare` colour attachment; Vulkan `LOAD_OP_DONT_CARE` returns prior memory on Adreno. | `pass.rs` (`target()`): rewrite `DONT_CARE` colour loads to `VK_ATTACHMENT_LOAD_OP_CLEAR` (clear value `0`). | **Strictly required** (Metal vs. Vulkan semantics). |
 | 2 | Metal orders framebuffer fetch in primitive order even for overlapping triangles inside one draw call; Vulkan subpass barriers only order separate draws. | `floor.rs`, `device.rs`, `render_pass.rs`, `render.rs`: enable `VK_EXT_rasterization_order_attachment_access` (colour feature) and set the matching subpass and pipeline colour-blend flags on the own-inputs path. | **Strictly required** (Metal vs. Vulkan semantics). |

@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C3=ACnh?= <trinhnt.tech@gmail.com>
+Date: Fri, 11 Dec 2026 21:56:18 +0700
+Subject: [PATCH] Rasterization-order attachment access under Arm's name
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The Mali-G68's r38p1 driver lists rasterization-order attachment access under Arm's name alone, the extension VK_EXT_rasterization_order_attachment_access was promoted from (same feature structure, subpass flag and pipeline flags). The runtime looked for the EXT name only, so on the Galaxy M35 every draw reading its colour attachments in place (iOS's backdrop and glass materials, fixed_frag_lph_cph) went the unordered way: drawn a triangle at a time, with the render pass restarted, storing and reloading the 1170x2532 drawable, before each list. A frame with materials made 16 such restarts and took 70 to 220 ms of the GPU's time.
+
+The floor now enables the EXT name where listed, else Arm's, with the same colour feature. The translator and the validation crate already took both names. The M35-shaped floor test lists Arm's name as the device does and checks the runtime takes it.
+
+iDroid: 5b432da
+Upstream-Status: Pending
+Signed-off-by: Trình <trinhnt.tech@gmail.com>
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/metal2vulkan-runtime/src/floor.rs      | 21 ++++++++++++++++---
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 21 +++++++++++++++++--
+ 2 files changed, 37 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 5e6adf6c0865b6879c35c1c951910d19d70ce9a6..8923c58afe209708e135b93f4660a466e2719539 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -170,6 +170,14 @@ pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[ash::ext::attachment_feedback
+ pub const RASTER_ORDER_EXTENSIONS: &[&CStr] =
+     &[ash::ext::rasterization_order_attachment_access::NAME];
+ 
++/// Arm's name of [`RASTER_ORDER_EXTENSIONS`] (`VK_ARM_rasterization_order_attachment_access`), the
++/// extension the EXT one was promoted from, which Mali drivers list in its place (the Mali-G68's
++/// r38p1 lists only this one). Its feature structure, its subpass flag and its pipeline flags are
++/// the EXT one's, value for value, so device creation takes it where the device lists it and not
++/// the EXT one, with the same colour feature.
++const RASTER_ORDER_ARM_EXTENSIONS: &[&CStr] =
++    &[ash::arm::rasterization_order_attachment_access::NAME];
++
+ /// The device extension of a sampler's border colour through a view's component mapping
+ /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
+ /// which no feature is enabled: device creation enables both, with the border swizzle's two
+@@ -1460,7 +1468,8 @@ unsafe fn query(
+         let feedback_loop_listed = listed(ash::ext::attachment_feedback_loop_layout::NAME);
+         let divisor_listed = listed(ash::khr::vertex_attribute_divisor::NAME)
+             || listed(ash::ext::vertex_attribute_divisor::NAME);
+-        let raster_order_listed = listed(ash::ext::rasterization_order_attachment_access::NAME);
++        let raster_order_listed = listed(ash::ext::rasterization_order_attachment_access::NAME)
++            || listed(ash::arm::rasterization_order_attachment_access::NAME);
+         let border_swizzle_listed = listed(ash::ext::border_color_swizzle::NAME);
+         let linear_attachment_listed = listed(ash::nv::linear_color_attachment::NAME);
+         let fault_listed = listed(ash::ext::device_fault::NAME);
+@@ -1721,7 +1730,13 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             *(feature.field)(&mut features) = vk::TRUE;
+         }
+     }
+-    let raster_order = RASTER_ORDER_EXTENSIONS.iter().all(|&name| listed(name))
++    // The EXT name where the device lists it, else Arm's, which names the same feature.
++    let raster_order_extensions = if RASTER_ORDER_EXTENSIONS.iter().all(|&name| listed(name)) {
++        RASTER_ORDER_EXTENSIONS
++    } else {
++        RASTER_ORDER_ARM_EXTENSIONS
++    };
++    let raster_order = raster_order_extensions.iter().all(|&name| listed(name))
+         && (RASTER_ORDER.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if raster_order {
+         for feature in RASTER_ORDER {
+@@ -1801,7 +1816,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             )
+             .chain(CALIBRATION_EXTENSIONS.iter().filter(|_| calibrates))
+             .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
+-            .chain(RASTER_ORDER_EXTENSIONS.iter().filter(|_| raster_order))
++            .chain(raster_order_extensions.iter().filter(|_| raster_order))
+             .chain(BORDER_SWIZZLE_EXTENSIONS.iter().filter(|_| border_swizzle))
+             .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
+             .chain(
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index bc5e90c8818340a6fa63c96ec4eeeaee70871d50..d87152eb6481ed6b395f7d9d68307afddac9f1f8 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -2902,7 +2902,8 @@ fn a_mali_g715_shaped_device_is_above_the_floor() {
+ /// (`nullDescriptor`, `robustImageAccess2`) is absent, `logicOp` / `dualSrcBlend` /
+ /// `shaderOutputLayer` / `shaderOutputViewportIndex` / `multiViewport` / `shaderClipDistance` /
+ /// `vertexPipelineStoresAndAtomics` are absent, and compute workgroups are capped at 512
+-/// invocations (`[512, 512, 512]`).
++/// invocations (`[512, 512, 512]`). Rasterization-order attachment access is listed under Arm's
++/// name alone (`VK_ARM_rasterization_order_attachment_access`), which the runtime takes.
+ #[test]
+ fn a_mali_g68_r38p1_shaped_device_is_above_the_floor() {
+     use crate::floor::shader_enables;
+@@ -2924,6 +2925,14 @@ fn a_mali_g68_r38p1_shaped_device_is_above_the_floor() {
+     device.features.core.dual_src_blend = vk::FALSE;
+     device.features.vulkan12.shader_output_layer = vk::FALSE;
+     device.features.vulkan12.shader_output_viewport_index = vk::FALSE;
++    // Its driver lists rasterization-order attachment access under Arm's name alone.
++    device
++        .extensions
++        .push(ash::arm::rasterization_order_attachment_access::NAME.to_owned());
++    device
++        .features
++        .raster_order
++        .rasterization_order_color_attachment_access = vk::TRUE;
+ 
+     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+     assert!(!capabilities.int64);
+@@ -2932,7 +2941,15 @@ fn a_mali_g68_r38p1_shaped_device_is_above_the_floor() {
+     assert!(!capabilities.null_descriptor);
+     assert!(!capabilities.robust_image_access2);
+     assert!(!capabilities.feedback_loop);
+-    assert!(!capabilities.raster_order);
++    // Arm's name takes the EXT one's place: draws reading their colour attachments in place keep
++    // one subpass, in rasterization order, rather than a pass restarted per triangle.
++    assert!(capabilities.raster_order);
++    assert!(capabilities
++        .extensions
++        .contains(&ash::arm::rasterization_order_attachment_access::NAME));
++    assert!(!capabilities
++        .extensions
++        .contains(&ash::ext::rasterization_order_attachment_access::NAME));
+     assert!(!capabilities.buffer_int64_atomics);
+     assert!(!capabilities.shared_int64_atomics);
+     assert!(!capabilities

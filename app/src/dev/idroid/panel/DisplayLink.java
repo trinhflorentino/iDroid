@@ -13,7 +13,7 @@ import android.view.Surface;
 final class DisplayLink {
     // The native display presents one panel. A previous Activity can destroy its surface
     // after the replacement has attached (for example after installing an update).
-    private static PanelView owner;
+    private static volatile PanelView owner;
 
     /** Whether this device has it. */
     static final boolean LOADED = load();
@@ -49,6 +49,24 @@ final class DisplayLink {
         return LOADED ? frameCount() : 0;
     }
 
+    /**
+     * The size of the picture the host's frames carry, as the last one said it: width in the
+     * high half of the long, height in the low, 0 where none has come. Under hardware rendering
+     * no frame reaches the panel's bitmap, so this is where its layout learns the panel's shape.
+     */
+    static long frameSize() {
+        return LOADED ? frameSizeNative() : 0;
+    }
+
+    /**
+     * Called from the link's thread when the pictures' size is new (its first, or another);
+     * the panel lays out again by it. The main thread's, where there is one to post to.
+     */
+    private static void onFrameSize() {
+        PanelView view = owner;
+        if (view != null) view.post(view::layoutByFrameSize);
+    }
+
     /** How many pictures a second the layer gets at most: what it asks the screen to refresh at. */
     static synchronized void frameRate(PanelView view, float hz) {
         if (view == owner) setFrameRate(hz);
@@ -61,6 +79,8 @@ final class DisplayLink {
     private static native void setAlpha(float alpha);
 
     private static native long frameCount();
+
+    private static native long frameSizeNative();
 
     private static native void setPanel(int left, int top, int width, int height, boolean on);
 

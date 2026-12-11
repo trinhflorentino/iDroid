@@ -5,6 +5,7 @@
 
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <ctime>
 #include <fcntl.h>
 #include <unistd.h>
@@ -23,6 +24,7 @@
 #include <vector>
 
 #include "battery.h"
+#include "commpage.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "iosurface.h"
@@ -31,6 +33,7 @@
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
+#include "shm.h"
 #include "vm.h"
 
 namespace idroid::iokit {
@@ -85,6 +88,34 @@ struct Value {
       if (kv.first == key) return &kv.second;
     return nullptr;
   }
+
+  // IOKit's serializer marks a floating-point CFNumber by its size, 63 bits for a double and
+  // 31 for a float, and sends its bits as they are (Flutter gives an IOSurface's width and
+  // height as doubles).
+  bool is_float() const { return bits == 63 || bits == 31; }
+
+  // The number's value as a double.
+  double real() const {
+    if (bits == 63) {
+      double d;
+      memcpy(&d, &num, 8);
+      return d;
+    }
+    if (bits == 31) {
+      float f;
+      memcpy(&f, &num, 4);
+      return f;
+    }
+    return static_cast<double>(static_cast<int64_t>(num));
+  }
+
+  // The number as an integer: a floating-point one truncated toward zero, and one out of range
+  // (or NaN) the largest, which no size or count is.
+  uint64_t integer() const {
+    if (!is_float()) return num;
+    double d = real();
+    return d > -9.2e18 && d < 9.2e18 ? static_cast<uint64_t>(static_cast<int64_t>(d)) : UINT64_MAX;
+  }
 };
 
 bool equal(const Value& a, const Value& b) {
@@ -103,7 +134,7 @@ bool equal(const Value& a, const Value& b) {
     return bytes(a, &x) && bytes(b, &y) && x == y;
   }
   switch (a.t) {
-    case Value::kNumber: return a.num == b.num;
+    case Value::kNumber: return a.is_float() || b.is_float() ? a.real() == b.real() : a.num == b.num;
     case Value::kBool: return a.b == b.b;
     case Value::kString: case Value::kData: return a.s == b.s;
     case Value::kArray: case Value::kSet:
@@ -442,12 +473,7 @@ int add_node(const Value& v, int parent) {
   return idx;
 }
 
-// The GPU, as Metal looks for it: an IOAcceleratorES that names the bundle in
-// /System/Library/Extensions to load and the device class in it (reims-vgpu's guest Metal
-// bundle). Published only where there is a GPU device (kernel/gpu.cpp): Metal takes the
-// hardware path in every process that finds one.
-void add_accelerator() {
-  if (!gpu::present()) return;
+void add_virtual_services() {
   int platform = -1;
   uint64_t top = 0;
   for (size_t i = 0; i < g_nodes.size(); ++i) {
@@ -455,6 +481,22 @@ void add_accelerator() {
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
   if (platform < 0) return;
+  auto publish = [&](Node n) {
+    n.id = ++top;
+    n.planes = 1;
+    n.props.t = Value::kDict;
+    n.parent = platform;
+    g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(n));
+  };
+
+  Node hid;
+  hid.name = hid.cls = "IOHIDResource";
+  hid.chain = {"IOHIDResource", "IOService", "IORegistryEntry", "OSObject"};
+  publish(std::move(hid));
+
+  // Metal looks up the guest driver bundle on an IOAcceleratorES service.
+  if (!gpu::present()) return;
   auto str = [](const char* s) {
     Value v;
     v.t = Value::kString;
@@ -464,17 +506,12 @@ void add_accelerator() {
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", gpu::kServiceClass, "IOService", "IORegistryEntry", "OSObject"};
-  n.id = top + 1;
-  n.planes = 1;
-  n.props.t = Value::kDict;
   n.props.dict = {{"IOClass", str("RgfxAccelerator")},
                   {"IOProviderClass", str("IOResources")},
                   {"IOMatchCategory", str(gpu::kServiceClass)},
                   {"MetalPluginName", str("reims-graphics")},
                   {"MetalPluginClassName", str("RgfxMetalDevice")}};
-  n.parent = platform;
-  g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
-  g_nodes.push_back(std::move(n));
+  publish(std::move(n));
 }
 
 bool conforms(const Node& n, const std::string& cls);
@@ -549,6 +586,51 @@ void add_smc() {
   g_nodes.push_back(std::move(n));
 }
 
+// What the actuator's driver publishes when the actuator's firmware runs. The audio server
+// starts its haptic server (com.apple.audio.hapticd) at the first match of this class and not
+// before, so without the service every haptic ends at a connection nobody accepts. The
+// actuator here is the audio driver's device (guest/audio), which needs no firmware: the
+// service is there from the start, on a device whose device tree has haptics.
+void add_haptics() {
+  int parent = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "AHSFirmwareReadyNotifier") return;
+    if (parent < 0 && g_nodes[i].name == "haptics-support-interface") parent = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (parent < 0) return;
+  Value cls;
+  cls.t = Value::kString;
+  cls.s = "AHSFirmwareReadyNotifier";
+  Node n;
+  n.name = n.cls = cls.s;
+  n.chain = {cls.s, "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {{"IOClass", cls}};
+  n.parent = parent;
+  g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(n));
+}
+
+// The disk's size is the phone's storage, where the files are: statfs answers that storage's
+// free space, and Settings takes the used space as the disk's size less that. The registry
+// is made ahead of time, maybe on another machine, so its size (128 GB) is replaced here.
+void size_disk() {
+  char hp[path::kMax];
+  path::resolve("/private/var", true, hp);
+  struct statfs hs{};
+  statfs(hp, &hs);
+  const uint64_t size = static_cast<uint64_t>(hs.f_blocks) * hs.f_bsize;
+  for (auto& n : g_nodes) {
+    if (n.cls != "IOMedia") continue;
+    for (auto& kv : n.props.dict)
+      if (kv.first == "Size") kv.second.num = size;
+  }
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -571,11 +653,13 @@ void load() {
   Value root;
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
   add_node(root, -1);
-  add_accelerator();
+  size_disk();
+  add_virtual_services();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_network_stack();
   add_smc();
+  add_haptics();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
@@ -815,6 +899,8 @@ std::vector<Iterator> g_iters;
 struct Connection {
   int node;
   uint32_t type;
+  bool home_button = false;
+  uint64_t report_queue = 0;
   uint32_t* fast_path = nullptr;  // a FastPath client's mapping: u32 size, then the latest event
 };
 std::vector<Connection> g_conns;
@@ -1211,6 +1297,10 @@ constexpr uint32_t kUsageConsumerControl = 0x01, kUsageTouchScreen = 0x04;
 constexpr uint32_t kUsagePageAppleVendor = 0xFF00, kUsagePageAppleVendorMotion = 0xFF0C, kUsagePageSensor = 0x20;
 constexpr uint32_t kUsageAccel = 0x03, kUsageGyro = 0x09, kUsageCompass = 0x0A;
 constexpr uint32_t kUsageDeviceMotion = 0x05, kUsageDeviceOrientation = 0x8A;
+// The ring/silent switch: a key of the telephony page (Ringer) on a telephony device, down
+// when the switch is at ring. backboardd reads its position at start with copyEvent and
+// takes a phone that gives none for one at silent.
+constexpr uint32_t kUsagePageTelephony = 0x0B, kUsageTelephonyPhone = 0x01, kUsageRinger = 0x2E;
 
 struct HidService {
   int node = -1;
@@ -1221,6 +1311,7 @@ struct HidService {
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
+bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
 
 // The service of a node (made on first use), or of a usage page. Lock held.
@@ -1241,13 +1332,6 @@ HidService* hid_service_for(uint32_t page, uint32_t usage) {
   return nullptr;
 }
 
-uint64_t mach_time_now() {
-  uint64_t t, off;
-  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
-  memcpy(&off, reinterpret_cast<void*>(vm::kCommpage + 0x88), 8);
-  return t + off;
-}
-
 uint64_t now_ns() {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1259,13 +1343,12 @@ uint64_t now_ns() {
 // given last to the same queue, which it becomes: a queue's times do not go back, while
 // each sensor's are its own. Lock held.
 uint64_t mach_time_of(uint64_t& floor, uint64_t host_ns) {
-  uint64_t at = mach_time_now();
+  uint64_t at = commpage::absolute_time();
   if (host_ns) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t now_ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
-    uint64_t rate;
-    asm volatile("mrs %0, cntfrq_el0" : "=r"(rate));
+    constexpr uint64_t rate = commpage::kFrequency;
     // An app that was held up hands on what it has late: a quarter of a second is believed.
     if (host_ns <= now_ns && now_ns - host_ns < 250000000ull) at -= (now_ns - host_ns) * rate / 1000000000ull;
   }
@@ -1279,8 +1362,7 @@ uint64_t mach_time_of(uint64_t& floor, uint64_t host_ns) {
 // millisecond of the one before, and the longest gap. Lock held.
 void touches_note(uint64_t arrived, uint64_t stamped) {
   static uint64_t since = 0, moves = 0, last[2], close[2], longest[2];
-  uint64_t rate;
-  asm volatile("mrs %0, cntfrq_el0" : "=r"(rate));
+  constexpr uint64_t rate = commpage::kFrequency;
   const uint64_t at[2] = {arrived, stamped};
   if (moves && arrived - last[0] > rate / 4) moves = 0;  // another touch: its first sample has no gap
   if (!moves) since = arrived, close[0] = close[1] = longest[0] = longest[1] = 0;
@@ -1395,7 +1477,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   } __attribute__((packed));
   Element q[6] = {};
   HidEventHeader head{};
-  const uint64_t arrived = mach_time_now();
+  const uint64_t arrived = commpage::absolute_time();
   head.timestamp = mach_time_of(d.input_time, time_ns);
   if (phase == 1 && log_on(Log::kFrames)) touches_note(arrived, head.timestamp);
   head.sender = g_nodes[d.node].id;
@@ -1440,12 +1522,12 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
 
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
 // volume), down or up.
-void key_from_host(HidService& d, uint32_t usage_page, uint32_t usage, bool down) {
+void enqueue_key(HidService& d, uint32_t usage_page, uint32_t usage, bool down, uint64_t timestamp = 0) {
   struct {
     HidEventHeader h;
     HidKeyboardEventData e;
   } __attribute__((packed)) q{};
-  q.h.timestamp = mach_time_of(d.input_time, 0);
+  q.h.timestamp = timestamp ? timestamp : mach_time_of(d.input_time, 0);
   q.h.sender = g_nodes[d.node].id;
   q.h.options = kHidOptAbsolute;
   q.h.event_count = 1;
@@ -1665,8 +1747,8 @@ void motion_properties(int node, const Request& rq) {
   if (!interval || interval->t != Value::kNumber) return;
   const MotionSensor* m = motion_sensor_of(node);
   if (!m) return;
-  ILOG(kMissing, "motion sensor %d: every %llu us", m->sensor, (unsigned long long)interval->num);
-  hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->num));
+  ILOG(kMissing, "motion sensor %d: every %llu us", m->sensor, (unsigned long long)interval->integer());
+  hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->integer()));
 }
 
 void input_from_host(const hostlink::Input& in) {
@@ -1689,8 +1771,11 @@ void input_from_host(const hostlink::Input& in) {
       f.source = in.source;
     } else if (f.source != in.source) return;
     touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
+  } else if (in.kind == hostlink::Input::kKey && in.a == (kUsagePageTelephony << 16 | kUsageRinger)) {
+    g_ringer_on = in.b != 0;
+    if (HidService* d = hid_service_for(kUsagePageTelephony, kUsageTelephonyPhone)) enqueue_key(*d, kUsagePageTelephony, kUsageRinger, g_ringer_on);
   } else if (in.kind == hostlink::Input::kKey) {
-    if (HidService* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl)) key_from_host(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
+    if (HidService* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl)) enqueue_key(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
   } else if (in.kind == hostlink::Input::kWheel) {
     if (HidService* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl)) wheel_from_host(*d, in.y);
   } else if (in.kind == hostlink::Input::kSensor) {
@@ -1711,6 +1796,78 @@ void input_from_host(const hostlink::Input& in) {
   }
 }
 
+// User devices and the event system live in different guest processes. Deliver reports
+// in order to the process that owns the consumer service's IODataQueue and Mach port.
+struct ButtonReport { uint64_t timestamp; bool down; };
+struct ButtonReports {
+  shm::Lock lock;
+  std::atomic<uint32_t> changed;
+  uint32_t head, count;
+  ButtonReport pending[32];
+};
+ButtonReports* g_buttons;
+pid_t g_button_reader;
+
+int32_t submit_button(ButtonReport report) {
+  shm::Hold hold(g_buttons->lock);
+  const size_t capacity = std::size(g_buttons->pending);
+  if (g_buttons->count == capacity) return kIOReturnNoSpace;
+  g_buttons->pending[(g_buttons->head + g_buttons->count) % capacity] = report;
+  ++g_buttons->count;
+  shm::wake_all(&g_buttons->changed);
+  return 0;
+}
+
+void* deliver_buttons(void*) {
+  for (;;) {
+    ButtonReport report;
+    const uint32_t seen = g_buttons->changed.load();
+    bool have;
+    {
+      shm::Hold hold(g_buttons->lock);
+      have = g_buttons->count != 0;
+      if (have) {
+        report = g_buttons->pending[g_buttons->head];
+        g_buttons->head = (g_buttons->head + 1) % std::size(g_buttons->pending);
+        --g_buttons->count;
+      }
+    }
+    if (!have) {
+      shm::wait(&g_buttons->changed, seen, -1);
+      continue;
+    }
+    std::lock_guard<std::mutex> hold(g_hid_lock);
+    if (auto* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl))
+      enqueue_key(*d, kUsagePageConsumer, 0x40, report.down, report.timestamp);
+  }
+}
+
+int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint64_t>& scalars,
+                      const std::string& input) {
+  switch (selector) {
+    case 0: {  // Create: consumer control, one Menu bit followed by seven padding bits.
+      constexpr uint8_t descriptor[] = {
+        0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x40, 0x15, 0x00, 0x25, 0x01, 0x75,
+        0x01, 0x95, 0x01, 0x81, 0x02, 0x75, 0x07, 0x95, 0x01, 0x81, 0x01, 0xc0,
+      };
+      Value props;
+      if (!parse_matching(input, &props)) return kIOReturnBadArgument;
+      const Value* d = props.get("ReportDescriptor");
+      if (!d || d->t != Value::kData || d->s.size() != sizeof descriptor ||
+          memcmp(d->s.data(), descriptor, sizeof descriptor)) return kIOReturnUnsupported;
+      cn.home_button = true;
+      return 0;
+    }
+    case 1: cn.home_button = false; return 0;  // Terminate
+    case 2:  // HandleReport
+      if (!cn.home_button) return kIOReturnNoDevice;
+      if (input.size() != 1 || scalars.size() != 1) return kIOReturnBadArgument;
+      return submit_button({scalars[0], (input[0] & 1) != 0});
+    case 4: return cn.home_button ? 0 : kIOReturnNoDevice;  // RegisterService
+    default: return kIOReturnUnsupported;
+  }
+}
+
 // User clients: services that accept io_connect_method without doing anything need a
 // class name here; the rest answer kIOReturnUnsupported.
 // Accepting clients answer success with zeroed outputs of the sizes asked for.
@@ -1722,7 +1879,7 @@ bool accepting(const std::string& cls) {
 // The layout properties of an IOSurface creation dictionary.
 uint64_t num_of(const Value& d, const char* key) {
   const Value* v = d.get(key);
-  return v && v->t == Value::kNumber ? v->num : 0;
+  return v && v->t == Value::kNumber ? v->integer() : 0;
 }
 
 bool surface_props(const std::string& ser, iosurface::Props* p) {
@@ -1756,6 +1913,10 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
 }
 
 }  // namespace
+
+void init_input() {
+  g_buttons = shm::make<ButtonReports>();
+}
 
 bool disk_node(const char* name, bool* raw, uint32_t* rdev) {
   *raw = name[0] == 'r';
@@ -2077,8 +2238,25 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u64(kFastPathBytes);
         return true;
       }
-      if (kind != Kobj::kIoConnect || rq.kobj_data >= g_conns.size() ||
-          !conforms(g_nodes[g_conns[rq.kobj_data].node], "IOHIDEventService") || rd.u32() != 0) {
+      if (kind != Kobj::kIoConnect || rq.kobj_data >= g_conns.size() || rd.u32() != 0) {
+        out.ret = kIOReturnUnsupported;
+        return true;
+      }
+      Connection& cn = g_conns[rq.kobj_data];
+      if (cn.home_button) {
+        // An input-only user device never receives get/set-report requests.
+        if (!cn.report_queue) {
+          if (vm::map_anon(&cn.report_queue, kHidQueueBytes, 0, 1, PROT_READ | PROT_WRITE) != 0) {
+            out.ret = kIOReturnNoMemory;
+            return true;
+          }
+          *reinterpret_cast<uint32_t*>(cn.report_queue) = kHidQueueSize;
+        }
+        out.u64(cn.report_queue);
+        out.u64(kHidQueueBytes);
+        return true;
+      }
+      if (!conforms(g_nodes[cn.node], "IOHIDEventService")) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
@@ -2111,6 +2289,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
       // set_properties, connect_set_properties,
       // service_close, wait_quiet(_with_options), acknowledge_notification
+      if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
+          g_nodes[g_conns[rq.kobj_data].node].cls == "IOHIDResource") {
+        Connection& cn = g_conns[rq.kobj_data];
+        if (cn.report_queue) vm::deallocate(cn.report_queue, kHidQueueBytes);
+        cn.report_queue = 0;
+        cn.home_button = false;
+      }
       if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) {
         if (conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass)) gpu::close(g_conns[rq.kobj_data].type);
         release_fast_path(g_conns[rq.kobj_data]);
@@ -2154,7 +2339,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       } else if (conforms(g_nodes[node], "IOHIDEventService")) {
         if (type != kHidEventServiceClientType) { out.ret = kIOReturnUnsupported; return true; }
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        hid_service(node);
+        HidService* h = hid_service(node);
+        if (h->usage_page == kUsagePageConsumer && g_button_reader != getpid()) {
+          pthread_t reader;
+          if (create_host_thread(&reader, nullptr, deliver_buttons, nullptr) == 0) {
+            pthread_detach(reader);
+            g_button_reader = getpid();
+          }
+        }
         hostlink::set_input_sink(input_from_host);
         hostlink::start();
       }
@@ -2245,7 +2437,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (scalar_out > 16) scalar_out = 16;
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
-      if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
+      if (cls == "IOHIDResource") {
+        out.ret = async ? kIOReturnUnsupported : button_method(g_conns[rq.kobj_data], selector, scalars, inband);
+        if (out.ret) return true;
+      } else if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
         // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order
         uint32_t idx;
         memcpy(&idx, inband.data(), 4);
@@ -2419,9 +2614,52 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // hang waiting for the next wake instead of activating immediately.
         oscal[0] = 1;
       } else if (conforms(g_nodes[cn.node], "IOHIDEventService")) {
-        // IOHIDEventServiceUserClient: 0 open(options), 1 close. Nothing here answers
-        // copyEvent or takes element values.
-        if (selector > 1) { out.ret = kIOReturnUnsupported; return true; }
+        // IOHIDEventServiceUserClient: 0 open(options), 1 close, 2 copyEvent(type, options;
+        // the matching event) -> the event. Only the telephony device answers copyEvent,
+        // with the ring/silent switch's position; nothing takes element values.
+        if (selector == 2) {
+          struct {
+            HidEventHeader h;
+            HidKeyboardEventData e;
+          } __attribute__((packed)) q{};
+          const auto& n = g_nodes[cn.node].props;
+          const Value* page = n.get("PrimaryUsagePage");
+          const Value* usage = n.get("PrimaryUsage");
+          HidKeyboardEventData match{};
+          if (inband.size() >= sizeof q) memcpy(&match, inband.data() + sizeof q.h, sizeof match);
+          if (!page || page->num != kUsagePageTelephony || !usage || usage->num != kUsageTelephonyPhone ||
+              scalars.empty() || scalars[0] != 3 || match.usage_page != kUsagePageTelephony ||
+              match.usage != kUsageRinger) {
+            out.ret = kIOReturnUnsupported;
+            return true;
+          }
+          q.h.timestamp = commpage::absolute_time();
+          q.h.sender = g_nodes[cn.node].id;
+          q.h.options = kHidOptAbsolute;
+          q.h.event_count = 1;
+          q.e.size = sizeof q.e;
+          q.e.type = 3;  // keyboard
+          q.e.options = kHidOptAbsolute;
+          q.e.usage_page = kUsagePageTelephony;
+          q.e.usage = kUsageRinger;
+          {
+            std::lock_guard<std::mutex> hold(g_hid_lock);
+            q.e.down = g_ringer_on;
+          }
+          if (ool_addr && ool_out) {
+            if (ool_out < sizeof q || !vm::range_in_guest(ool_addr, sizeof q)) { out.ret = kIOReturnBadArgument; return true; }
+            memcpy(reinterpret_cast<void*>(ool_addr), &q, sizeof q);
+            ool_written = sizeof q;
+            inband_out = 0;
+          } else {
+            if (inband_out < sizeof q) { out.ret = kIOReturnBadArgument; return true; }
+            inband_out = sizeof q;
+            memcpy(obytes.data(), &q, sizeof q);
+          }
+        } else if (selector > 1) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
       } else if (!accepting(cls)) {
         out.ret = kIOReturnUnsupported;
         return true;

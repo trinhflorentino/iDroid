@@ -63,6 +63,7 @@ class Frames(threading.Thread):
         super().__init__(daemon=True)
         self.sock, self.cond = sock, threading.Condition()
         self.last, self.count, self.at, self.keep, self.on = None, 0, 0.0, None, None
+        self.closed = False
 
     def run(self):
         try:
@@ -77,15 +78,20 @@ class Frames(threading.Thread):
                             self.keep.append(f)
                     self.cond.notify_all()
         except (EOFError, OSError):
+            pass
+        finally:
             with self.cond:
+                self.closed = True
                 self.cond.notify_all()
 
     def settled(self, quiet):
         """The newest frame once none has arrived for `quiet` seconds, or after twice that
         if the screen keeps animating."""
         with self.cond:
-            while self.last is None:
+            while self.last is None and not self.closed:
                 self.cond.wait()
+            if self.last is None:
+                raise EOFError("panel link closed")
             end = time.time() + 2 * quiet
             while time.time() - self.at < quiet and time.time() < end:
                 self.cond.wait(min(quiet - (time.time() - self.at), end - time.time()) + 0.01)
@@ -167,7 +173,10 @@ def main(argv):
     while i < len(argv):
         cmd = argv[i]
         if cmd == "shot":
-            w, h, seq, px = frames.settled(1.5 if acted else 0.3)
+            try:
+                w, h, seq, px = frames.settled(1.5 if acted else 0.3)
+            except EOFError as e:
+                sys.exit(e)
             write_png(argv[i + 1], w, h, px)
             print(f"{argv[i + 1]}: frame {seq}, {w}x{h} ({frames.count} received), panel {'on' if frames.on else 'off'}")
             i += 2
@@ -194,9 +203,11 @@ def main(argv):
             acted = True
         elif cmd == "wake":  # the side button, if the panel is off
             with frames.cond:
-                while frames.on is None:
+                while frames.on is None and not frames.closed:
                     frames.cond.wait()
                 on = frames.on
+            if on is None:
+                sys.exit("panel link closed")
             if not on:
                 for down in (1, 0):
                     s.sendall(struct.pack("<5I", KEY, 0x0C, 0x30, down, 0))

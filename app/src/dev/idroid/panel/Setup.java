@@ -225,8 +225,17 @@ final class Setup {
             // not readable by this app
         }
         if (v == null || v.isEmpty()) v = property("persist.sys.fflag.override." + flag);
-        if ("false".equalsIgnoreCase(v)) return Phantom.OFF;
+        if (!flagOn(v)) return Phantom.OFF;
         return prefs(c).getBoolean(PHANTOM_ADB, false) ? Phantom.ADB : Phantom.ON;
+    }
+
+    /**
+     * A feature flag as Android's FeatureFlagUtils reads it: set, it is on only if it says
+     * "true" (any case); unset, it is the flag's default, and the phantom monitor's is on.
+     * So "0" - which some ROMs' settings and ADB recipes write - is off, as Android takes it.
+     */
+    private static boolean flagOn(String v) {
+        return v == null || v.isEmpty() || Boolean.parseBoolean(v);
     }
 
     static void phantomLiftedWithAdb(Context c) {

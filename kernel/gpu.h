@@ -36,6 +36,8 @@ bool present();
 void keep_from(const char* program);
 // Whether this process's program is one of those.
 bool kept_from_here();
+// Whether the program of that name is one of them.
+bool kept_from(const char* program);
 
 // IOServiceOpen on the accelerator with this connect type. Returns an IOReturn.
 int32_t open(uint32_t type);
