@@ -191,7 +191,21 @@ const (
 	ldaprMask      = 0x3FFFFC00
 	ldapr          = 0x38BFC000 // LDAPR{B,H} Wt/Xt, [Xn] (size in bits 31:30)
 	ldar           = 0x08DFFC00 // LDAR{B,H} Wt/Xt, [Xn]
+	pacgaMask      = 0xFFE0FC00
+	pacga          = 0x9AC03000 // PACGA Xd, Xn, Xm|SP
+	eorReg         = 0xCA000000 // EOR Xd, Xn, Xm
 )
+
+// plainPacga is PACGA's EOR, or 0 where w is no PACGA or its modifier is SP (which EOR does
+// not take). ikernel's software PACGA, which a host without it traps to, is the same
+// exclusive or (kernel/isa_compat.cpp): code that signs and code that checks agree whichever
+// of the two each runs.
+func plainPacga(w uint32) uint32 {
+	if w&pacgaMask != pacga || (w>>16)&0x1F == 0x1F {
+		return 0
+	}
+	return eorReg | w&0x001F03FF
+}
 
 // plainLdapr is LDAPR's LDAR, or 0 where w is no LDAPR.
 func plainLdapr(w uint32) uint32 {
@@ -299,6 +313,9 @@ func rewriteCode(b []byte, m mapping, o Options) int {
 					}
 					if p == 0 && o.Ldar {
 						p = plainLdapr(w)
+					}
+					if p == 0 && o.Pacga {
+						p = plainPacga(w)
 					}
 					if p != 0 {
 						le.PutUint32(b[off:], p)
@@ -475,18 +492,20 @@ func applyCodePatches(b []byte) (int, error) {
 type Options struct {
 	Ldar    bool // LDAPR to LDAR: for a host without RCpc
 	NoPauth bool // XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth
+	Pacga   bool // PACGA to EOR: for a host without generic PAuth
 }
 
 // HostOptions are the options for the machine fwprep runs on (the phone, when the app
 // installs the firmware). Elsewhere (a Mac preparing a cache for a device) they are the
 // defaults, which suit a host with every feature.
 func HostOptions() Options {
-	// The phone's build is GOOS=android, which "linux" does not match: NoPauth looks for
-	// both. Ldar is left as it was, so that this changes nothing on a phone with PAuth.
-	linux := runtime.GOOS == "linux" || runtime.GOOS == "android"
+	// The phone's build is GOOS=android, which "linux" does not match: each looks for both.
+	// A phone with PAuth has RCpc too (both ARMv8.3): there none of them changes anything.
+	arm64 := (runtime.GOOS == "linux" || runtime.GOOS == "android") && runtime.GOARCH == "arm64"
 	return Options{
-		Ldar:    runtime.GOOS == "linux" && runtime.GOARCH == "arm64" && !hostHWCap(hwcapLRCPC),
-		NoPauth: linux && runtime.GOARCH == "arm64" && !hostHWCap(hwcapPACA),
+		Ldar:    arm64 && !hostHWCap(hwcapLRCPC),
+		NoPauth: arm64 && !hostHWCap(hwcapPACA),
+		Pacga:   arm64 && !hostHWCap(hwcapPACG),
 	}
 }
 
@@ -494,6 +513,7 @@ const (
 	atHWCap    = 16
 	hwcapLRCPC = 1 << 15
 	hwcapPACA  = 1 << 30
+	hwcapPACG  = 1 << 31
 )
 
 // hostHWCap reports whether AT_HWCAP has bit; true where the auxiliary vector cannot be read.
@@ -660,6 +680,52 @@ func refreshWatchCachePatches(root string) error {
 	return writeFileAtomic(stamp, []byte(watchCachePatchVersion))
 }
 
+// A root whose cache an older fwprep prepared on this phone gets the rewrites added since
+// (rewriteCode, which leaves what it rewrote before as it is), before a boot (`fwprep job`):
+// once for each version, stamped once done. A run stopped half way leaves instructions of
+// both forms, which do the same; the next one finishes. Nothing to do where the host has
+// what they are for.
+const cacheRewriteVersion = "1\n" // 1: PACGA, and LDAPR on a phone
+
+func refreshCacheRewrites(root string, o Options) error {
+	dir := filepath.Join(root, "System/Library/Caches/com.apple.dyld")
+	if _, err := os.Stat(filepath.Join(dir, "dyld_shared_cache_arm64e")); err != nil {
+		return nil // no cache yet: an install prepares it with these
+	}
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-rewrites.version")
+	if b, err := os.ReadFile(stamp); err == nil && string(b) == cacheRewriteVersion {
+		return nil
+	}
+	if o.Ldar || o.Pacga {
+		all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
+		if err != nil {
+			return err
+		}
+		for _, p := range all {
+			if !cacheFileName.MatchString(filepath.Base(p)) {
+				continue
+			}
+			if err := mapFile(p, func(b []byte) error {
+				if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
+					return nil
+				}
+				for _, m := range plainMappings(b) {
+					if m.initp&4 != 0 {
+						rewriteCode(b, m, o)
+					}
+				}
+				return nil
+			}); err != nil {
+				return fmt.Errorf("%s: %w", filepath.Base(p), err)
+			}
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(stamp, []byte(cacheRewriteVersion))
+}
+
 // cloneCache puts the firmware's cache files from src into dir, as clones where the file
 // system has them (APFS: only the blocks the preparation changes take space), for
 // prepareCache to prepare: the main file and its subcaches, not the symbols, the atlas or
@@ -700,6 +766,7 @@ func cacheCmd(args []string) error {
 	o := HostOptions()
 	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
 	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
+	fl.BoolVar(&o.Pacga, "pacga", o.Pacga, "rewrite PACGA to EOR, for a device without generic PAuth (the default on such a device)")
 	fl.Parse(args)
 	if fl.NArg() != 1 || (*from != "" && *patchOnly) {
 		usage()

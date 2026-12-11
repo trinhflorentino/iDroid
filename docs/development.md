@@ -89,7 +89,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 
 | Option | Effect |
 | --- | --- |
-| `--log trap,missing,load,vm,path,enter,caller,frames,signals` | What to trace: every trap, unimplemented calls, loaded images, memory operations, path translation, trap entries, callers' stacks; `frames` logs once per second the display swaps shown and how long each waited; `signals` logs once per second, per process, how often guest code came back through a host signal (SIGSYS, an emulated instruction, a copy-on-write fault) beside the fast svc path, and the busiest sites with their shared-cache offsets |
+| `--log trap,missing,load,vm,path,enter,caller,frames,signals` | What to trace: every trap, unimplemented calls, loaded images, memory operations, path translation, trap entries, callers' stacks; `frames` logs once per second the display swaps shown and how long each waited; `signals` logs once per second, per process, how often guest code came back through a host signal (SIGSYS, an emulated instruction, a copy-on-write fault) beside the fast svc path, and the busiest sites with their shared-cache offsets and images |
 | `--only PROG,…` | Trace only the named programs |
 | `--guest-env K=V` | Add an environment variable to traced programs (`OS_ACTIVITY_DT_MODE=1` routes `os_log` to `stderr`) |
 | `--probe ADDR[:HITS[:REG:OFF[:OFF2]]]` | Log registers (and optional memory dereference) when execution hits a guest address |

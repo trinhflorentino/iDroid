@@ -579,5 +579,8 @@ func jobCmd(args []string) error {
 	if err := refreshWatchCachePatches(*root); err != nil {
 		return err
 	}
+	if err := refreshCacheRewrites(*root, HostOptions()); err != nil {
+		return err
+	}
 	return ensureOwnJobs(*root)
 }

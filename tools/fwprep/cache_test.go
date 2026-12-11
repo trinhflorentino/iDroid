@@ -217,3 +217,37 @@ func TestRewritePauthKeepsCorecrypto(t *testing.T) {
 		t.Errorf("rewrote %d in corecrypto, whose FIPS self-test hashes its code", n)
 	}
 }
+
+func TestPlainPacga(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		in, want uint32
+	}{
+		{"pacga x0, x1, x2 -> eor x0, x1, x2", 0x9AC23020, 0xCA020020},
+		{"pacga x8, x8, x10 -> eor x8, x8, x10", 0x9ACA3108, 0xCA0A0108},
+		{"pacga x0, xzr, x2 -> eor x0, xzr, x2", 0x9AC233E0, 0xCA0203E0},
+		{"pacga x0, x1, sp: left", 0x9ADF3020, 0},
+		{"pacia x9, x13: not this one's", 0xDAC101A9, 0},
+	} {
+		if got := plainPacga(c.in); got != c.want {
+			t.Errorf("%s: %#08x -> %#08x, want %#08x", c.name, c.in, got, c.want)
+		}
+	}
+}
+
+// PACGA becomes EOR only with Options.Pacga, and only in an image's instructions.
+func TestRewriteCodePacga(t *testing.T) {
+	for _, o := range []Options{{}, {Pacga: true}} {
+		b, m := pauthImage("/usr/lib/libobjc.A.dylib")
+		binary.LittleEndian.PutUint32(b[m.foff+0x1004:], 0x9ACA3108) // pacga x8, x8, x10
+		binary.LittleEndian.PutUint32(b[m.foff+0x2000:], 0x9ACA3108) // data that looks like it
+		rewriteCode(b, m, o)
+		want := []uint32{0x9ACA3108, 0x9ACA3108}
+		if o.Pacga {
+			want[0] = 0xCA0A0108
+		}
+		if got := words(b, m.foff+0x1004, m.foff+0x2000); !slices.Equal(got, want) {
+			t.Errorf("%+v: got %#08x, want %#08x", o, got, want)
+		}
+	}
+}

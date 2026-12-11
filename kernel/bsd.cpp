@@ -25,6 +25,7 @@
 
 #include "hostlink.h"
 #include "iokit.h"
+#include "isa_compat.h"
 #include "darwin.h"
 #include "loader.h"
 #include "log.h"
@@ -269,7 +270,12 @@ Sys do_mmap(const uint64_t* a) {
     struct stat st;
     if (fstat(fd, &st) == 0 && st.st_size > off) {
       uint64_t in_file = static_cast<uint64_t>(st.st_size - off);
-      loader::rewrite_tpidrro(addr, (in_file < len ? in_file : len) & ~3ull);
+      const uint64_t code_len = (in_file < len ? in_file : len) & ~3ull;
+      loader::rewrite_tpidrro(addr, code_len);
+      // And the instructions this host lacks, as the loader does to the executable.
+      if (uint64_t n = isa_compat::rewrite(addr, code_len))
+        ILOG(kLoad, "rewrote %llu instructions without a trap at %#llx", (unsigned long long)n,
+             (unsigned long long)addr);
     }
     mprotect(r, len, prot);
   }

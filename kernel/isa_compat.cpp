@@ -4,12 +4,9 @@
 
 #include <asm/sigcontext.h>
 #include <sys/auxv.h>
-#include <sys/random.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
-#include <array>
-#include <bit>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -21,7 +18,6 @@ namespace idroid::isa_compat {
 namespace {
 
 bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc;
-std::array<uint64_t, 2> g_generic_key;
 
 fpsimd_context* fp_context(mcontext_t& m) {
   auto* p = m.__reserved;
@@ -80,44 +76,20 @@ bool jscvt(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
-// Software PACGA yields a keyed 32-bit code in the upper half of the result.
-// Keep the key across guest forks so related processes compute the same code.
-uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
-  const auto [k0, k1] = g_generic_key;
-  uint64_t v0 = 0x736f6d6570736575ull ^ k0;
-  uint64_t v1 = 0x646f72616e646f6dull ^ k1;
-  uint64_t v2 = 0x6c7967656e657261ull ^ k0;
-  uint64_t v3 = 0x7465646279746573ull ^ k1;
-  // SipHash-2-4 over the two 64-bit operands.
-  const auto round = [&] {
-    v0 += v1;
-    v1 = std::rotl(v1, 13) ^ v0;
-    v0 = std::rotl(v0, 32);
-    v2 += v3;
-    v3 = std::rotl(v3, 16) ^ v2;
-    v0 += v3;
-    v3 = std::rotl(v3, 21) ^ v0;
-    v2 += v1;
-    v1 = std::rotl(v1, 17) ^ v2;
-    v2 = std::rotl(v2, 32);
-  };
-  for (const uint64_t word : {pointer, modifier, uint64_t{16} << 56}) {
-    v3 ^= word;
-    round();
-    round();
-    v0 ^= word;
-  }
-  v2 ^= 0xff;
-  for (unsigned i = 0; i < 4; ++i) round();
-  return (v0 ^ v1 ^ v2 ^ v3) & 0xffffffff00000000ull;
-}
+// Software PACGA: the operands' exclusive or, which one EOR computes. Code that signs data
+// and code that checks it must agree, in this process and in the others it shares data
+// with; the shared cache's PACGA (tools/fwprep/cache.go) and the programs' (rewrite) are
+// that EOR, and what still traps (a modifier in SP, corecrypto) gets the same. No key
+// protects anything here: the guest's other pointer authentication is gone too.
+uint64_t generic_code(uint64_t pointer, uint64_t modifier) { return pointer ^ modifier; }
 
 // The cache already contains unsigned addresses and ikernel disables guest
 // address-authentication keys on hosts that implement them. The shared cache's
 // authenticated branches, PAC/AUT, XPACD and most LDRAA are rewritten to plain forms when
 // it is prepared, and XPACI and the stubs' BRAA where fwprep ran on a host without PAuth
-// (tools/fwprep/cache.go: rewriteCode); what reaches here is the LDRAA whose offset no LDR
-// takes, corecrypto, and code outside the cache (dyld, the programs).
+// (tools/fwprep/cache.go: rewriteCode); the code outside the cache (dyld, the programs, an
+// app's dylibs) when it is mapped (rewrite). What reaches here is the LDRAA whose offset no
+// LDR takes, corecrypto, and code that is no file's (JIT).
 bool address_pac(mcontext_t& m, uint32_t insn) {
   const uint32_t op = insn & 0xffffe000u;
   const uint32_t unary = insn & 0xffffffe0u;
@@ -205,8 +177,6 @@ void init() {
   g_address_pac = !(hwcap & HWCAP_PACA);
   g_generic_pac = !(hwcap & HWCAP_PACG);
   g_rcpc = !(hwcap & HWCAP_LRCPC);
-  if (g_generic_pac && getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
-    fatal("cannot initialize software PACGA key");
   if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc)
     ILOG(kLoad, "software ARM64 instructions:%s%s%s%s", g_jscvt ? " JSCVT" : "",
          g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "", g_rcpc ? " RCpc" : "");
@@ -226,6 +196,85 @@ static uint64_t host_frequency() {
   uint64_t f;
   asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
   return f;
+}
+
+// The instruction emulate() would carry out, as one the host runs (0 where there is none).
+// What emulate() does with it, the plain form does too, but for a fault: a branch to an
+// address that is not the guest's faults at the target, not at the branch.
+static uint32_t plain_form(uint32_t insn) {
+  if (g_address_pac) {
+    if (insn == 0xd65f0bffu || insn == 0xd65f0fffu) return 0xd65f03c0u;  // RETAA/RETAB: RET
+    const uint32_t branch = insn & 0xffdff800u;
+    if ((branch == 0xd71f0800u || (branch == 0xd61f0800u && (insn & 31) == 31)) &&
+        ((insn >> 5) & 31) != 31)
+      return 0xd61f0000u | (insn & (1u << 21)) | (insn & (31u << 5));  // BR/BLR Xn
+    const uint32_t op = insn & 0xffffe000u;
+    const uint32_t unary = insn & 0xffffffe0u;
+    if (op == 0xdac10000u || (op == 0xdac12000u && ((insn >> 5) & 31) == 31) ||
+        unary == 0xdac143e0u || unary == 0xdac147e0u)
+      return 0xd503201fu;  // PAC/AUT and XPAC: NOP
+    if ((insn & 0xff200400u) == 0xf8200400u) {  // LDRAA/LDRAB: LDR
+      const uint32_t rn = (insn >> 5) & 31, rt = insn & 31;
+      const int off = (static_cast<int>((insn >> 12) & 0x1ff) - static_cast<int>((insn >> 13) & 0x200)) * 8;
+      if (insn & (1u << 11)) {  // pre-index, written back
+        if (rn == rt || off < -256 || off > 255) return 0;
+        return 0xf8400c00u | (static_cast<uint32_t>(off) & 0x1ff) << 12 | rn << 5 | rt;
+      }
+      if (off >= 0) return 0xf9400000u | static_cast<uint32_t>(off / 8) << 10 | rn << 5 | rt;
+      if (off >= -256) return 0xf8400000u | (static_cast<uint32_t>(off) & 0x1ff) << 12 | rn << 5 | rt;
+      return 0;
+    }
+  }
+  if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u && ((insn >> 16) & 31) != 31)
+    return 0xca000000u | (insn & 0x001f03ffu);  // PACGA Xd, Xn, Xm: EOR Xd, Xn, Xm
+  if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
+    return 0x08dffc00u | (insn & 0xc00003ffu);  // LDAPR: LDAR
+  return 0;
+}
+
+// Section flags: S_ATTR_PURE_INSTRUCTIONS, S_ATTR_SOME_INSTRUCTIONS.
+constexpr uint32_t kInstructions = 0x80000000u | 0x00000400u;
+
+uint64_t rewrite(uint64_t addr, uint64_t len) {
+  if (!g_address_pac && !g_generic_pac && !g_rcpc) return 0;
+  const auto* image = reinterpret_cast<const uint8_t*>(addr);
+  const auto word = [&](uint64_t at) { uint32_t v; memcpy(&v, image + at, 4); return v; };
+  if (len < 32 || word(0) != 0xfeedfacfu || word(4) != 0x0100000cu) return 0;
+  const uint32_t ncmds = word(16);
+  const uint64_t end = 32 + static_cast<uint64_t>(word(20));
+  if (end > len) return 0;
+  // Twice over the load commands: an encrypted image's code is not its instructions.
+  for (int pass = 0; pass < 2; ++pass) {
+    uint64_t hits = 0;
+    for (uint64_t at = 32, k = 0; k < ncmds && at + 8 <= end; ++k) {
+      const uint32_t cmd = word(at), size = word(at + 4);
+      if (size < 8 || at + size > end) break;
+      if (pass == 0 && cmd == 0x2c /* LC_ENCRYPTION_INFO_64 */ && size >= 20 && word(at + 16) != 0)
+        return 0;
+      if (pass == 1 && cmd == 0x19 /* LC_SEGMENT_64 */ && size >= 72) {
+        const uint32_t nsects = word(at + 64);
+        for (uint64_t s = at + 72, n = 0; n < nsects && s + 80 <= at + size; ++n, s += 80) {
+          uint64_t ssize;
+          memcpy(&ssize, image + s + 40, 8);
+          const uint64_t from = word(s + 48);  // the section's offset in the file
+          if (!(word(s + 64) & kInstructions) || from > len || ssize > len - from) continue;
+          auto* w = reinterpret_cast<uint32_t*>(addr + from);
+          for (uint64_t i = 0; i < ssize / 4; ++i) {
+            if (const uint32_t p = plain_form(w[i])) {
+              w[i] = p;
+              ++hits;
+            }
+          }
+        }
+      }
+      at += size;
+    }
+    if (pass == 1) {
+      if (hits) __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+      return hits;
+    }
+  }
+  return 0;
 }
 
 bool emulate(ucontext_t* uc) {

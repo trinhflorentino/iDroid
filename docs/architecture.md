@@ -19,8 +19,10 @@ app and links are structured, and where everything lives in the repository.
   pointer-authentication keys switched off (requires Linux 5.13+ on CPUs with PAuth; Linux
   5.10 suffices on CPUs without PAuth), so signed pointers behave as plain pointers. Where a
   processor lacks Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
-  are rewritten to plain forms (and `LDAPR` to `LDAR` when RCpc is absent); remaining
-  unsupported instructions trap and are handled in software by `ikernel` (`isa_compat.cpp`,
+  are rewritten to plain forms (`LDAPR` to `LDAR` when RCpc is absent, `PACGA` to `EOR`
+  when generic PAuth is), in the cache by `fwprep` and in the programs, `dyld` and an app's
+  own dylibs by `ikernel` as it maps them; remaining unsupported instructions (`FJCVTZS`,
+  corecrypto's, JIT code) trap and are handled in software by `ikernel` (`isa_compat.cpp`,
   experimental).
 - **Hardware is described, not emulated.** The IOKit registry is generated from the phone's
   own device tree (`fwprep registry`). Without GPU acceleration, the display is a
