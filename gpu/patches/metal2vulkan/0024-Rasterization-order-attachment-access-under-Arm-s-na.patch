@@ -15,12 +15,12 @@ Upstream-Status: Pending
 Signed-off-by: Trình <trinhnt.tech@gmail.com>
 Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- crates/metal2vulkan-runtime/src/floor.rs      | 21 ++++++++++++++++---
- .../metal2vulkan-runtime/src/tests/floor.rs   | 21 +++++++++++++++++--
- 2 files changed, 37 insertions(+), 5 deletions(-)
+ crates/metal2vulkan-runtime/src/floor.rs      | 26 ++++++++++++++++---
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 21 +++++++++++++--
+ 2 files changed, 41 insertions(+), 6 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 5e6adf6c0865b6879c35c1c951910d19d70ce9a6..8923c58afe209708e135b93f4660a466e2719539 100644
+index 5e6adf6c0865b6879c35c1c951910d19d70ce9a6..7746f872e98a3ec9c68e8aff96d8d57aa9f3a2db 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -170,6 +170,14 @@ pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[ash::ext::attachment_feedback
@@ -38,7 +38,19 @@ index 5e6adf6c0865b6879c35c1c951910d19d70ce9a6..8923c58afe209708e135b93f4660a466
  /// The device extension of a sampler's border colour through a view's component mapping
  /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
  /// which no feature is enabled: device creation enables both, with the border swizzle's two
-@@ -1460,7 +1468,8 @@ unsafe fn query(
+@@ -264,7 +272,10 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
+         Some(VkExtension::KhrMaintenance8)
+     } else if name == ash::ext::line_rasterization::NAME {
+         Some(VkExtension::ExtLineRasterization)
+-    } else if name == ash::ext::rasterization_order_attachment_access::NAME {
++    } else if name == ash::ext::rasterization_order_attachment_access::NAME
++        // Arm's name of it, the same feature value for value (`RASTER_ORDER_ARM_EXTENSIONS`).
++        || name == ash::arm::rasterization_order_attachment_access::NAME
++    {
+         Some(VkExtension::ExtRasterizationOrderAttachmentAccess)
+     } else if name == ash::ext::attachment_feedback_loop_layout::NAME {
+         Some(VkExtension::ExtAttachmentFeedbackLoopLayout)
+@@ -1460,7 +1471,8 @@ unsafe fn query(
          let feedback_loop_listed = listed(ash::ext::attachment_feedback_loop_layout::NAME);
          let divisor_listed = listed(ash::khr::vertex_attribute_divisor::NAME)
              || listed(ash::ext::vertex_attribute_divisor::NAME);
@@ -48,7 +60,7 @@ index 5e6adf6c0865b6879c35c1c951910d19d70ce9a6..8923c58afe209708e135b93f4660a466
          let border_swizzle_listed = listed(ash::ext::border_color_swizzle::NAME);
          let linear_attachment_listed = listed(ash::nv::linear_color_attachment::NAME);
          let fault_listed = listed(ash::ext::device_fault::NAME);
-@@ -1721,7 +1730,13 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -1721,7 +1733,13 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
              *(feature.field)(&mut features) = vk::TRUE;
          }
      }
@@ -63,7 +75,7 @@ index 5e6adf6c0865b6879c35c1c951910d19d70ce9a6..8923c58afe209708e135b93f4660a466
          && (RASTER_ORDER.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
      if raster_order {
          for feature in RASTER_ORDER {
-@@ -1801,7 +1816,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -1801,7 +1819,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
              )
              .chain(CALIBRATION_EXTENSIONS.iter().filter(|_| calibrates))
              .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
@@ -73,10 +85,10 @@ index 5e6adf6c0865b6879c35c1c951910d19d70ce9a6..8923c58afe209708e135b93f4660a466
              .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
              .chain(
 diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
-index bc5e90c8818340a6fa63c96ec4eeeaee70871d50..d87152eb6481ed6b395f7d9d68307afddac9f1f8 100644
+index f129ee0660431316f73847ea04d8ebbebcf56a25..3acf2bb0f8e8ddab786b38f8275ba0ac4d306d30 100644
 --- a/crates/metal2vulkan-runtime/src/tests/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
-@@ -2902,7 +2902,8 @@ fn a_mali_g715_shaped_device_is_above_the_floor() {
+@@ -2905,7 +2905,8 @@ fn a_mali_g715_shaped_device_is_above_the_floor() {
  /// (`nullDescriptor`, `robustImageAccess2`) is absent, `logicOp` / `dualSrcBlend` /
  /// `shaderOutputLayer` / `shaderOutputViewportIndex` / `multiViewport` / `shaderClipDistance` /
  /// `vertexPipelineStoresAndAtomics` are absent, and compute workgroups are capped at 512
@@ -86,7 +98,7 @@ index bc5e90c8818340a6fa63c96ec4eeeaee70871d50..d87152eb6481ed6b395f7d9d68307afd
  #[test]
  fn a_mali_g68_r38p1_shaped_device_is_above_the_floor() {
      use crate::floor::shader_enables;
-@@ -2924,6 +2925,14 @@ fn a_mali_g68_r38p1_shaped_device_is_above_the_floor() {
+@@ -2927,6 +2928,14 @@ fn a_mali_g68_r38p1_shaped_device_is_above_the_floor() {
      device.features.core.dual_src_blend = vk::FALSE;
      device.features.vulkan12.shader_output_layer = vk::FALSE;
      device.features.vulkan12.shader_output_viewport_index = vk::FALSE;
@@ -101,7 +113,7 @@ index bc5e90c8818340a6fa63c96ec4eeeaee70871d50..d87152eb6481ed6b395f7d9d68307afd
  
      let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
      assert!(!capabilities.int64);
-@@ -2932,7 +2941,15 @@ fn a_mali_g68_r38p1_shaped_device_is_above_the_floor() {
+@@ -2935,7 +2944,15 @@ fn a_mali_g68_r38p1_shaped_device_is_above_the_floor() {
      assert!(!capabilities.null_descriptor);
      assert!(!capabilities.robust_image_access2);
      assert!(!capabilities.feedback_loop);

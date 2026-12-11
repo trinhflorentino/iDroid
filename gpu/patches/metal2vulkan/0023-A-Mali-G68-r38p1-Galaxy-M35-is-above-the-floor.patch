@@ -98,7 +98,7 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  .../metal2vulkan-runtime/src/tests/arrays.rs  |  130 +-
  .../metal2vulkan-runtime/src/tests/device.rs  |   11 +-
  .../metal2vulkan-runtime/src/tests/fetch.rs   |  111 +-
- .../metal2vulkan-runtime/src/tests/floor.rs   |  328 +-
+ .../metal2vulkan-runtime/src/tests/floor.rs   |  347 +-
  .../src/tests/null_descriptor.rs              |   20 +-
  .../src/tests/translate.rs                    |   15 +-
  .../src/tests/viewports.rs                    |   13 +-
@@ -163,7 +163,7 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
  .../public_fixture_expectations_engine.tsv    |   62 +-
  docs/REFUSALS.md                              |   16 +-
  .../regen_device_profiles.py                  |   16 +-
- 79 files changed, 10321 insertions(+), 3142 deletions(-)
+ 79 files changed, 10332 insertions(+), 3150 deletions(-)
  create mode 100644 crates/metal2vulkan/src/spirv/lower_int64.rs
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
@@ -2453,7 +2453,7 @@ index fdf2fd38f7cc2743db59bf8db98549240b2829c5..84887af282e1f2ac4cfbc86c1b4d7b1d
          });
      }
 diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
-index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee70871d50 100644
+index db8463d2221b323fdd7579a629e073d66c2cdf01..f129ee0660431316f73847ea04d8ebbebcf56a25 100644
 --- a/crates/metal2vulkan-runtime/src/tests/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
 @@ -8,12 +8,13 @@ use crate::floor::{
@@ -2625,7 +2625,46 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
      assert_eq!(enabled.core.occlusion_query_precise, vk::TRUE);
      assert_eq!(enabled.vulkan11.multiview, vk::TRUE);
      assert_eq!(enabled.vulkan11.shader_draw_parameters, vk::TRUE);
-@@ -520,17 +530,12 @@ fn each_missing_feature_is_named() {
+@@ -489,11 +499,11 @@ fn under_the_floor_as_a_g78() -> Queried {
+ #[test]
+ fn the_small_floor_takes_a_device_without_the_layer_output_and_with_workgroups_of_512() {
+     let device = under_the_floor_as_a_g78();
+-    let below = crate::floor::decide_under(&device, false).expect_err("under the floor");
+-    let named: Vec<String> = below.missing.iter().map(|m| format!("{m:?}")).collect();
+-    assert_eq!(named.len(), 4, "{named:?}");
+-    assert!(named[0].contains("shaderOutputLayer"), "{named:?}");
+-    assert!(named[1..].iter().all(|m| m.contains("maxComputeWorkGroup")), "{named:?}");
++    // The floor itself takes it now, as it takes the Mali-G68 (workgroups of 512, the `Layer`
++    // output where reported).
++    let capabilities =
++        crate::floor::decide_under(&device, false).unwrap_or_else(|below| panic!("{below}"));
++    assert_eq!(capabilities.features.vulkan12.shader_output_layer, vk::FALSE);
+     let capabilities =
+         crate::floor::decide_under(&device, true).unwrap_or_else(|below| panic!("{below}"));
+     // Left off, not asked of the device: the translator refuses what would write `Layer`.
+@@ -502,15 +512,18 @@ fn the_small_floor_takes_a_device_without_the_layer_output_and_with_workgroups_o
+ 
+ #[test]
+ fn the_small_floor_enables_the_layer_output_where_reported_and_is_the_floor_otherwise() {
+-    let capabilities = crate::floor::decide_under(&at_the_floor(), true)
+-        .unwrap_or_else(|below| panic!("{below}"));
++    // The floor no longer asks for `shaderOutputLayer`, so its device reports it here.
++    let mut reported = at_the_floor();
++    reported.features.vulkan12.shader_output_layer = vk::TRUE;
++    let capabilities =
++        crate::floor::decide_under(&reported, true).unwrap_or_else(|below| panic!("{below}"));
+     assert_eq!(capabilities.features.vulkan12.shader_output_layer, vk::TRUE);
+     // Workgroups under 512 are under it too, and so is everything else the floor asks for.
+     let mut device = under_the_floor_as_a_g78();
+     device.limits.max_compute_work_group_invocations = 511;
+     assert!(crate::floor::decide_under(&device, true).is_err());
+     let mut device = under_the_floor_as_a_g78();
+-    device.features.core.shader_int64 = vk::FALSE;
++    device.features.vulkan13.shader_demote_to_helper_invocation = vk::FALSE;
+     assert!(crate::floor::decide_under(&device, true).is_err());
+ }
+ 
+@@ -520,17 +533,12 @@ fn each_missing_feature_is_named() {
      const V12: &str = "VkPhysicalDeviceVulkan12Features";
      const V13: &str = "VkPhysicalDeviceVulkan13Features";
      const CORE: &str = "VkPhysicalDeviceFeatures";
@@ -2644,7 +2683,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
          (
              |f| f.vulkan12.runtime_descriptor_array = vk::FALSE,
              feature(V12, "runtimeDescriptorArray"),
-@@ -683,10 +688,6 @@ fn each_missing_feature_is_named() {
+@@ -683,10 +691,6 @@ fn each_missing_feature_is_named() {
              |f| f.core.tessellation_shader = vk::FALSE,
              feature(CORE, "tessellationShader"),
          ),
@@ -2655,7 +2694,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
          (
              |f| f.core.sample_rate_shading = vk::FALSE,
              feature(CORE, "sampleRateShading"),
-@@ -735,10 +736,6 @@ fn each_missing_feature_is_named() {
+@@ -735,10 +739,6 @@ fn each_missing_feature_is_named() {
              |f| f.vulkan13.maintenance4 = vk::FALSE,
              feature(V13, "maintenance4"),
          ),
@@ -2666,7 +2705,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
          (
              |f| f.core.sampler_anisotropy = vk::FALSE,
              feature(CORE, "samplerAnisotropy"),
-@@ -755,7 +752,6 @@ fn each_missing_feature_is_named() {
+@@ -755,7 +755,6 @@ fn each_missing_feature_is_named() {
              |f| f.core.shader_image_gather_extended = vk::FALSE,
              feature(CORE, "shaderImageGatherExtended"),
          ),
@@ -2674,7 +2713,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
          (
              |f| f.core.full_draw_index_uint32 = vk::FALSE,
              feature(CORE, "fullDrawIndexUint32"),
-@@ -776,14 +772,6 @@ fn each_missing_feature_is_named() {
+@@ -776,14 +775,6 @@ fn each_missing_feature_is_named() {
              |f| f.core.depth_clamp = vk::FALSE,
              feature(CORE, "depthClamp"),
          ),
@@ -2689,7 +2728,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
          (
              |f| f.core.large_points = vk::FALSE,
              feature(CORE, "largePoints"),
-@@ -873,19 +861,19 @@ fn each_low_limit_is_named() {
+@@ -873,19 +864,19 @@ fn each_low_limit_is_named() {
              6 * 65_536 + 24_000,
          ),
          (
@@ -2715,7 +2754,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
          ),
          (
              |d| d.limits.max_compute_work_group_size[2] = 63,
-@@ -1317,7 +1305,7 @@ fn every_missing_item_is_named_at_once() {
+@@ -1317,7 +1308,7 @@ fn every_missing_item_is_named_at_once() {
      let mut device = at_the_floor();
      device.extensions.clear();
      device.features.vulkan13.dynamic_rendering = vk::FALSE;
@@ -2724,7 +2763,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
      device.limits.max_color_attachments = 4;
      device.families[0].queue_flags = vk::QueueFlags::COMPUTE;
      device.memory = memory(&[DEVICE_LOCAL, SHARED_MEMORY]);
-@@ -1328,9 +1316,8 @@ fn every_missing_item_is_named_at_once() {
+@@ -1328,9 +1319,8 @@ fn every_missing_item_is_named_at_once() {
          below.missing,
          [
              Missing::Extension(ash::khr::swapchain::NAME),
@@ -2735,7 +2774,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
              feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
              Missing::Limit {
                  name: "maxColorAttachments",
-@@ -1351,7 +1338,7 @@ fn every_missing_item_is_named_at_once() {
+@@ -1351,7 +1341,7 @@ fn every_missing_item_is_named_at_once() {
      assert_eq!(
          below.to_string(),
          "the device is below the runtime's floor: it lacks VK_KHR_swapchain; \
@@ -2744,7 +2783,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
           maxColorAttachments 4, below 8; a queue family with graphics and compute; a memory \
           type with VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | \
           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT for buffers (the device offers buffers: type 0 \
-@@ -2039,24 +2026,29 @@ fn a_set_layout_the_device_does_not_support_is_named() {
+@@ -2039,24 +2029,29 @@ fn a_set_layout_the_device_does_not_support_is_named() {
  #[test]
  fn the_optional_features_decide_the_capabilities() {
      type Set = fn(&mut Features);
@@ -2777,7 +2816,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
          ),
          (
              |f| {
-@@ -2064,14 +2056,12 @@ fn the_optional_features_decide_the_capabilities() {
+@@ -2064,14 +2059,12 @@ fn the_optional_features_decide_the_capabilities() {
                      .shader_subgroup_uniform_control_flow = vk::TRUE
              },
              "subgroup_uniform_control_flow",
@@ -2794,7 +2833,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
          ),
      ];
      assert_eq!(
-@@ -2079,11 +2069,15 @@ fn the_optional_features_decide_the_capabilities() {
+@@ -2079,11 +2072,15 @@ fn the_optional_features_decide_the_capabilities() {
          OPTIONAL.len(),
          "an optional feature has no case"
      );
@@ -2811,7 +2850,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
              ("float16", capabilities.float16),
              (
                  "storage_read_without_format",
-@@ -2098,24 +2092,37 @@ fn the_optional_features_decide_the_capabilities() {
+@@ -2098,24 +2095,37 @@ fn the_optional_features_decide_the_capabilities() {
                  capabilities.subgroup_uniform_control_flow,
              ),
              ("texel_offset_operand", capabilities.texel_offset_operand),
@@ -2856,7 +2895,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
  }
  
  /// A table row's cells, each trimmed and stripped of code quotes.
-@@ -2217,6 +2224,10 @@ fn the_readme_states_the_floor() {
+@@ -2217,6 +2227,10 @@ fn the_readme_states_the_floor() {
      for (header, features) in [
          (["Feature", "Structure", "Used for"], REQUIRED),
          (["Optional feature", "Structure", "Used for"], OPTIONAL),
@@ -2867,7 +2906,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
          (
              ["Portability feature", "Structure", "Used for"],
              PORTABILITY,
-@@ -2252,6 +2263,19 @@ fn the_readme_states_the_floor() {
+@@ -2252,6 +2266,19 @@ fn the_readme_states_the_floor() {
              ["Vertex-store feature", "Structure", "Used for"],
              VERTEX_STORES,
          ),
@@ -2887,7 +2926,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
          (
              ["Quad-control feature", "Structure", "Used for"],
              QUAD_CONTROL,
-@@ -2482,9 +2506,11 @@ fn every_device_the_loader_lists_is_above_the_floor() {
+@@ -2482,9 +2509,11 @@ fn every_device_the_loader_lists_is_above_the_floor() {
              .push_next(&mut vulkan11)
              .push_next(&mut vulkan12)
              .push_next(&mut vulkan13)
@@ -2900,7 +2939,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
          if enabled(ash::khr::shader_maximal_reconvergence::NAME) {
              features = features.push_next(&mut maximal_reconvergence);
          }
-@@ -2699,8 +2725,9 @@ fn a_device_with_no_cached_coherent_type_opens_where_the_floor_chooses_its_types
+@@ -2699,8 +2728,9 @@ fn a_device_with_no_cached_coherent_type_opens_where_the_floor_chooses_its_types
  fn a_device_that_does_not_calibrate_the_host_clock_is_above_the_floor_without_the_calibration() {
      let calibrated = |device: &Queried| {
          let capabilities = decide(device).unwrap_or_else(|below| panic!("{below}"));
@@ -2912,7 +2951,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
          assert_eq!(enabled, capabilities.calibrates);
          capabilities.calibrates
      };
-@@ -2715,8 +2742,9 @@ fn a_device_that_does_not_calibrate_the_host_clock_is_above_the_floor_without_th
+@@ -2715,8 +2745,9 @@ fn a_device_that_does_not_calibrate_the_host_clock_is_above_the_floor_without_th
      assert!(TIME_DOMAINS[1] == crate::HOST_DOMAIN);
  }
  
@@ -2924,7 +2963,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
  /// translator) when the device reports it.
  #[test]
  fn the_optional_stage_and_viewport_features_are_enabled_where_reported() {
-@@ -2724,7 +2752,7 @@ fn the_optional_stage_and_viewport_features_are_enabled_where_reported() {
+@@ -2724,7 +2755,7 @@ fn the_optional_stage_and_viewport_features_are_enabled_where_reported() {
      use metal2vulkan::device::VkFeature;
  
      type Set = fn(&mut Features);
@@ -2933,7 +2972,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
          (
              |f| f.core.shader_clip_distance = vk::TRUE,
              CLIP_DISTANCES,
-@@ -2745,6 +2773,26 @@ fn the_optional_stage_and_viewport_features_are_enabled_where_reported() {
+@@ -2745,6 +2776,26 @@ fn the_optional_stage_and_viewport_features_are_enabled_where_reported() {
              VERTEX_STORES,
              VkFeature::VertexPipelineStoresAndAtomics,
          ),
@@ -2960,7 +2999,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
      ];
      for (set, table, vk_feature) in cases {
          let bare = decide(&at_the_floor()).unwrap_or_else(|below| panic!("{below}"));
-@@ -2759,13 +2807,64 @@ fn the_optional_stage_and_viewport_features_are_enabled_where_reported() {
+@@ -2759,13 +2810,64 @@ fn the_optional_stage_and_viewport_features_are_enabled_where_reported() {
      }
  }
  
@@ -3027,7 +3066,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
      device
          .extensions
          .push(ash::ext::rasterization_order_attachment_access::NAME.to_owned());
-@@ -2774,6 +2873,8 @@ fn a_mali_g715_shaped_device_is_above_the_floor() {
+@@ -2774,6 +2876,8 @@ fn a_mali_g715_shaped_device_is_above_the_floor() {
          .raster_order
          .rasterization_order_color_attachment_access = vk::TRUE;
      let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
@@ -3036,7 +3075,7 @@ index db8463d2221b323fdd7579a629e073d66c2cdf01..bc5e90c8818340a6fa63c96ec4eeeaee
      assert!(!capabilities.robust_image_access2);
      assert!(!capabilities.feedback_loop);
      assert!(capabilities.raster_order);
-@@ -2787,11 +2888,72 @@ fn a_mali_g715_shaped_device_is_above_the_floor() {
+@@ -2787,11 +2891,72 @@ fn a_mali_g715_shaped_device_is_above_the_floor() {
      );
      assert_eq!(capabilities.features.core.multi_viewport, vk::FALSE);
      assert_eq!(
