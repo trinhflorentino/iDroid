@@ -30,6 +30,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "sigstat.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -566,6 +567,7 @@ extern "C" ThreadHost* idroid_thread_host_for_enter() {
 }
 
 extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, ucontext_t* uc) {
+  sigstat::note(sigstat::Kind::kFastSvc, 0, 0);
   call_enter(th, uc);
   trap::dispatch(uc);
   call_leave(th, uc);
@@ -587,11 +589,17 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     return;
   }
   // A write into memory that is being made shareable: it waited, and goes again.
-  if (sig == SIGSEGV && vm::write_held(reinterpret_cast<uint64_t>(si->si_addr))) return;
+  if (sig == SIGSEGV && vm::write_held(reinterpret_cast<uint64_t>(si->si_addr))) {
+    sigstat::note(sigstat::Kind::kHeld, pc, 0);
+    return;
+  }
   // A write into a write-protected CoW snapshot range: restore writability and retry.
   if (sig == SIGSEGV && si->si_code == SEGV_ACCERR &&
       pc != reinterpret_cast<uint64_t>(si->si_addr) &&
-      memobj::on_write_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
+      memobj::on_write_fault(reinterpret_cast<uint64_t>(si->si_addr))) {
+    sigstat::note(sigstat::Kind::kCow, pc, 0);
+    return;
+  }
   // A fault inside idroid_guest_cas32 (unmapped or read-only guest memory): return -1.
   if ((sig == SIGSEGV || sig == SIGBUS) &&
       pc >= reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_lo) &&
@@ -619,6 +627,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   }
   switch (sig) {
     case SIGSYS: {
+      sigstat::note(sigstat::Kind::kSigsys, pc, 0);
       ThreadHost* th = current_thread();
       if (th) call_enter(th, uc);
       trap::dispatch(uc);
@@ -626,7 +635,14 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       return;
     }
     case SIGILL:
-      if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
+      if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) {
+        if (log_on(Log::kSignals)) {
+          uint32_t insn;
+          memcpy(&insn, reinterpret_cast<const void*>(pc), sizeof insn);
+          sigstat::note(sigstat::Kind::kEmulated, pc, insn);
+        }
+        return;
+      }
       if (emulate_sysreg(uc)) return;
       crash_report(sig, si, uc, "illegal instruction");
       break;

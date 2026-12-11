@@ -21,6 +21,7 @@ add_executable(ikernel
   kernel/identity.cpp
   kernel/signals.cpp
   kernel/isa_compat.cpp
+  kernel/sigstat.cpp
   kernel/entry.S
   kernel/trap.cpp
   kernel/bsd.cpp
