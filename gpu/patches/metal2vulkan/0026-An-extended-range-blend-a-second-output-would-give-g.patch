@@ -21,12 +21,26 @@ Upstream-Status: Pending
 Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Trình <trinhnt.tech@gmail.com>
 ---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
  .../lower/stage_io/extended_unorm_color.rs    |  7 ++++---
  .../src/pipeline/extended_blend.rs            | 21 +++++++++++++++----
  .../src/pipeline/extended_blend/tests.rs      | 14 +++++++++++++
  .../src/pipeline/link/graphics.rs             |  1 +
- 4 files changed, 36 insertions(+), 7 deletions(-)
+ 5 files changed, 37 insertions(+), 8 deletions(-)
 
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 20d0d53fd7e15d364c3e2c79c67ffd9af352497f..e66d37020eddd6b312c798f19b15592223439d17 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2427;
++pub const SEMANTICS_VERSION: u32 = 2428;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 index d8e76459a3da42b7e19bb663c305405fe55640f2..b2334fe58d390916f9e0512286bb9ed4bdca426b 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
