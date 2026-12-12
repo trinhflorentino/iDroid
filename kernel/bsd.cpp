@@ -1369,16 +1369,28 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         uint64_t lo = a[0], hi = a[0] + a[1];
         if (!vm::range_in_guest(lo, a[1])) return Sys::fail(d::EINVAL_);
         memobj::prepare_write(lo, a[1]);
+        // Through copy_in/copy_out: a range the host cannot read or write (the guest's PROT_NONE)
+        // is the guest's EPERM, as XNU's vm_map_zero refuses an entry without write, not a fault
+        // in ikernel (WebContent died so).
+        static const uint8_t zeroes[65536] = {};
+        auto zero = [&](uint64_t at, uint64_t n) {
+          for (uint64_t k; n; at += k, n -= k)
+            if (!copy_out(at, zeroes, k = n < sizeof zeroes ? n : sizeof zeroes)) return false;
+          return true;
+        };
         uint64_t plo = (lo + 4095) & ~4095ull, phi = hi & ~4095ull;
+        bool ok = true;
         if (plo < phi) {
+          uint8_t first = 1;
+          // Shared memory keeps its contents through MADV_DONTNEED: the probe tells.
           if (madvise(reinterpret_cast<void*>(plo), phi - plo, MADV_DONTNEED) != 0 ||
-              *reinterpret_cast<volatile uint8_t*>(plo) != 0)
-            memset(reinterpret_cast<void*>(plo), 0, phi - plo);
-          memset(reinterpret_cast<void*>(lo), 0, plo - lo);
-          memset(reinterpret_cast<void*>(phi), 0, hi - phi);
+              !copy_in(&first, plo, 1) || first != 0)
+            ok = zero(plo, phi - plo);
+          ok = ok && zero(lo, plo - lo) && zero(phi, hi - phi);
         } else {
-          memset(reinterpret_cast<void*>(lo), 0, a[1]);
+          ok = zero(lo, a[1]);
         }
+        if (!ok) return Sys::fail(d::EPERM_);
       }
       // MADV_FREE (5), MADV_FREE_REUSABLE (7): the contents are not needed any more (how
       // malloc gives freed pages back). Linux's MADV_FREE is the same promise: the pages
