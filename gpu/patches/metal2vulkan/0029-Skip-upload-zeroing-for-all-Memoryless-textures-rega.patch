@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C3=ACnh?= <trinhnt.tech@gmail.com>
+Date: Sat, 12 Dec 2026 18:23:04 +0700
+Subject: [PATCH] Skip upload zeroing for all Memoryless textures regardless of
+ usage flags
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Signed-off-by: Trình <trinhnt.tech@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 15 +++++++--------
+ 1 file changed, 7 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 4f3decfece6fb37cf7a0347c613dfe0111895d37..19d0ce6c1fe1d9674fbe191595b9d3d97525dd7e 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2266,10 +2266,9 @@ impl Device {
+                     }
+                     _ => Bind::Pooled,
+                 };
+-                let memoryless_target = d.storage_mode == StorageMode::Memoryless
+-                    && d.usage == TextureUsage::RENDER_TARGET;
++                let memoryless = d.storage_mode == StorageMode::Memoryless;
+                 let zeroed =
+-                    matches!(source, Source::Plain | Source::Managed(..)) && !memoryless_target;
++                    matches!(source, Source::Plain | Source::Managed(..)) && !memoryless;
+                 Some(second_plane(core, &d, &shape, &second, bind, zeroed)?)
+             }
+             None => None,
+@@ -2330,11 +2329,11 @@ impl Device {
+         };
+         let (mut named, mut first, mut home) = (named, first, home);
+         // A texture the runtime places reads zero until written ([`Zero`]): not one in a heap's
+-        // memory, over a buffer's bytes, or a Memoryless render target (which Metal disallows
+-        // blitting or viewing and whose render passes clear on load or DontCare).
+-        let memoryless_target =
+-            d.storage_mode == StorageMode::Memoryless && d.usage == TextureUsage::RENDER_TARGET;
+-        let placed = matches!(source, Source::Plain | Source::Managed(..)) && !memoryless_target;
++        // memory, over a buffer's bytes, or of `Memoryless` storage (which Metal disallows
++        // blitting or viewing and whose render passes clear on load or DontCare regardless of
++        // extra usage flags such as PixelFormatView).
++        let memoryless = d.storage_mode == StorageMode::Memoryless;
++        let placed = matches!(source, Source::Plain | Source::Managed(..)) && !memoryless;
+         // Over an import in place, the import's buffer and the image's offset in it.
+         let mut acquired = None;
+         // In place, where its linear image takes the attachment usage for resolves, the bytes

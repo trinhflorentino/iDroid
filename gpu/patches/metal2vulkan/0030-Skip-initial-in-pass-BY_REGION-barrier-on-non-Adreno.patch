@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C3=ACnh?= <trinhnt.tech@gmail.com>
+Date: Sat, 12 Dec 2026 18:23:05 +0700
+Subject: [PATCH] Skip initial in-pass BY_REGION barrier on non-Adreno
+ raster-order GPUs
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Signed-off-by: Trình <trinhnt.tech@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/render_encoder.rs | 15 ++++++---------
+ 1 file changed, 6 insertions(+), 9 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index d4044a426482b5228b692665074d81f10642cf52..6dbd7994c7f6bfa3623ad0b0b2096ea2342d39dc 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2630,16 +2630,13 @@ impl RenderCommandEncoder {
+         let core = &*self.core;
+         let building = (self.building.as_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+-        // The rendering's first draw that reads in place pays it too: Vulkan orders the
+-        // attachment's load before the draw's input attachment read, and the barrier makes that
+-        // order explicit on tiled GPUs whose drivers need it. Where
+-        // `VK_EXT_rasterization_order_attachment_access` is active (`core.raster_order`), the
+-        // subpass flag already orders later draws' colour-attachment reads after earlier draws'
+-        // writes in rasterization order without a per-draw subpass barrier, while
+-        // `in_place_first_pending` still guarantees one load-to-first-read barrier in each
+-        // rendering instance (even after ordinary draws or an `interrupt()` restart).
++        // With `VK_EXT_rasterization_order_attachment_access` /
++        // `VK_ARM_rasterization_order_attachment_access` (`core.raster_order`), the subpass flag
++        // orders attachment loads/clears and earlier draws before input attachment reads without
++        // an in-pass barrier. Keep the initial `in_place_first_pending` barrier on Adreno
++        // (`core.adreno_two_subpasses`), whose single-subpass driver path requires it.
+         let needs_barrier = if core.raster_order {
+-            self.in_place_first_pending
++            core.adreno_two_subpasses && self.in_place_first_pending
+         } else {
+             self.in_place_owed || self.in_place_first_pending
+         };
