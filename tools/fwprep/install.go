@@ -39,13 +39,19 @@ type firmwareSet struct {
 	deviceTreeSize uint64
 }
 
-const phoneDevice = "iPhone14,7"
+const (
+	phoneDevice = "iPhone14,7"
+	macDevice   = "MacBookAir10,1"
+)
 
-// The firmwares install knows, by device. The watch's is watchOS 27.2 (24S118); the app's
-// FirmwareDownload.java has the same members.
+// The firmwares install knows, by device. Device.java lists the same IPSW members.
 var firmwares = map[string]firmwareSet{
 	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, deviceTree, deviceTreeSize},
 	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "DeviceTree.n207sap.im4p", 39613},
+	// MacBook Air (M1): macOS 27.2.1 (26B131).
+	macDevice: {25595954706, "141-12228-174.dmg.aea", 11274289152, "141-12293-176.dmg.aea", 2415919104, "DeviceTree.j313ap.im4p", 43208},
+	// iPad mini (6th generation), Wi-Fi: iPadOS 27.2.1 (24B156), laid out as the phone's.
+	"iPad14,1": {11076975641, "141-10472-224.dmg.aea", 8053063680, "141-09336-234.dmg.aea", 2415919104, "DeviceTree.j310ap.im4p", 40079},
 }
 
 // members are what install reads of the firmware's IPSW, the device tree first; the
@@ -139,12 +145,32 @@ func install(args []string) error {
 		if err != nil {
 			return err
 		}
-		err = extract(im, "", filepath.Join(*root, "private/preboot/Cryptexes/OS"), nil, progressBytes)
-		im.Close()
-		if err != nil {
-			return fmt.Errorf("OS cryptex: %w", err)
+		if *device == macDevice {
+			cryptexRoot := filepath.Join(*root, "System/Volumes/Preboot/Cryptexes/OS")
+			err = extract(im, "", cryptexRoot, nil, progressBytes)
+			im.Close()
+			if err != nil {
+				return fmt.Errorf("OS cryptex: %w", err)
+			}
+			linkDir := filepath.Join(*root, "System/Cryptexes")
+			if err := os.MkdirAll(linkDir, 0o755); err != nil {
+				return err
+			}
+			link := filepath.Join(linkDir, "OS")
+			if _, lerr := os.Lstat(link); os.IsNotExist(lerr) {
+				if err := os.Symlink("../Volumes/Preboot/Cryptexes/OS", link); err != nil {
+					return err
+				}
+			}
+			cacheDir = filepath.Join(cryptexRoot, "System/Library/dyld")
+		} else {
+			err = extract(im, "", filepath.Join(*root, "private/preboot/Cryptexes/OS"), nil, progressBytes)
+			im.Close()
+			if err != nil {
+				return fmt.Errorf("OS cryptex: %w", err)
+			}
+			cacheDir = filepath.Join(*root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld")
 		}
-		cacheDir = filepath.Join(*root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld")
 	}
 
 	step("cache")
@@ -174,8 +200,14 @@ func install(args []string) error {
 	}
 
 	step("data")
-	if err := prepareData(*root, *ikernel, false); err != nil {
-		return fmt.Errorf("data volume: %w", err)
+	if *device == macDevice {
+		if err := prepareMacOSData(*root); err != nil {
+			return fmt.Errorf("macOS data volume: %w", err)
+		}
+	} else {
+		if err := prepareData(*root, *ikernel, false); err != nil {
+			return fmt.Errorf("data volume: %w", err)
+		}
 	}
 
 	// What scripts/demo.sh marks a root it installed with.

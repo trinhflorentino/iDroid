@@ -1,0 +1,12 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="clip_send">Send text to iOS</string>
+    <string name="clip_get">Copy text from iOS</string>
+    <string name="clip_ok">Text copied</string>
+    <string name="clip_failed">No text or clipboard unavailable</string>
+    <string name="clip_long">Text exceeds 4087 UTF-8 bytes</string>
+    <string name="clip_title">Clipboard</string>
+    <string name="clip_detail">Transfer plain text through iDroid Clip</string>
+    <string name="clip_install">Install iDroid Clip in iOS</string>
+    <string name="clip_pending">Installing in iOS. Wait for the Clip icon.</string>
+</resources>

@@ -329,6 +329,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     case M_task_dyld_process_info_notify_get_trap:
       if (a[1]) put<uint32_t>(a[1], 0);
       return KERN_SUCCESS;
+    case M_macx_triggers: return KERN_SUCCESS;
     case M_iokit_user_client_trap: return iokit::user_client_trap(a);
     default:
       ILOG(kMissing, "mach %s (%d)", mach_name(n), n);

@@ -29,7 +29,8 @@ int current_task();
 int32_t pid_of_task(int t);
 int task_create_for_spawn(int32_t pid, int parent_task);
 void become_task(int task);
-void task_destroy(int task);
+// A late reaper must not destroy another process that reused the slot.
+void task_destroy(int task, int32_t pid);
 // A send right to task t's task port, inserted into this task's space; with a pid, only
 // while task t is that process's (0 when it is not).
 uint32_t task_port_name(int task, int32_t pid = -1);

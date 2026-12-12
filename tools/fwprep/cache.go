@@ -618,10 +618,26 @@ var watchCodePatches = []codePatch{
 	{0x1C3C03CFC, []uint32{0xD503237F}, []uint32{0xD65F03C0}},
 }
 
+// macOS 27.2.1 (26B131, MacBookAir10,1): libsystem_malloc's xzone pointer-range reservation
+// probes a fixed 40-bit address (0x7180000000 + 24 GiB), where 39-bit Android hosts map
+// Bionic/linker64/stack, so fixed mach_vm_map returns KERN_NO_SPACE (3). Clearing the
+// strict-abort flag lets libmalloc take its built-in fallback cleanly. Unlike
+// watchCodePatches, this patch is required with and without a GPU and is never restored.
+var macCodePatches = []codePatch{
+	{0x181E8C00C, []uint32{0x39556108}, []uint32{0x52800008}},
+}
+
 // The patches of the caches that have their own, by the UUID in the main file's header;
 // every other cache gets codePatches, which fail on a cache they were not made for.
 var patchesByCache = map[string][]codePatch{
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
+	"c208f2eb29b03d9eba5645fd90e37b16": macCodePatches,
+}
+
+// Caches whose own patches are CPU-only GPU disables that ikernel restores when a GPU is
+// present (via idroid-restore / idroid-restore-apps).
+var restoreForGPUByCache = map[string]bool{
+	"5d2c3c24243038ad87c8de1e45cab89c": true,
 }
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
@@ -639,12 +655,15 @@ func selectCodePatches(dir string) {
 	if _, err := f.ReadAt(uuid, 0x58); err != nil {
 		return
 	}
-	if p, ok := patchesByCache[fmt.Sprintf("%x", uuid)]; ok {
+	id := fmt.Sprintf("%x", uuid)
+	if p, ok := patchesByCache[id]; ok {
 		activePatches = p
-		replaced.Lock()
-		replaced.uuid = fmt.Sprintf("%x", uuid)
-		replaced.words = map[uint64]uint32{}
-		replaced.Unlock()
+		if restoreForGPUByCache[id] {
+			replaced.Lock()
+			replaced.uuid = id
+			replaced.words = map[uint64]uint32{}
+			replaced.Unlock()
+		}
 	}
 }
 
@@ -720,8 +739,12 @@ func saveAppsRestore(dir string) error {
 		return nil
 	}
 	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
-	patches, ok := patchesByCache[strings.TrimPrefix(lines[0], "uuid ")]
-	if !ok || !strings.HasPrefix(lines[0], "uuid ") {
+	if !strings.HasPrefix(lines[0], "uuid ") {
+		return nil
+	}
+	id := strings.TrimPrefix(lines[0], "uuid ")
+	patches, ok := patchesByCache[id]
+	if !ok || !restoreForGPUByCache[id] || len(patches) < windowServerPatches {
 		return nil
 	}
 	server := map[uint64]bool{}
@@ -958,8 +981,24 @@ func prepareCacheFile(path string, o Options) error {
 }
 
 // mapFile gives fn the file, mapped shared and writable: what fn changes is the file's.
+// Sealed read-only cache files (e.g. macOS after sealMacSystemFiles) are made temporarily
+// owner-writable and restored to their original mode once unmapped.
 func mapFile(path string, fn func(b []byte) error) error {
+	var restoreMode os.FileMode
+	restore := false
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil && os.IsPermission(err) {
+		if st, serr := os.Stat(path); serr == nil && st.Mode().Perm()&0o200 == 0 {
+			if os.Chmod(path, st.Mode().Perm()|0o200) == nil {
+				restoreMode = st.Mode().Perm()
+				restore = true
+				f, err = os.OpenFile(path, os.O_RDWR, 0)
+			}
+		}
+	}
+	if restore {
+		defer os.Chmod(path, restoreMode)
+	}
 	if err != nil {
 		return err
 	}
@@ -1095,6 +1134,42 @@ func stampCacheRewrites(root string) error {
 		return err
 	}
 	return writeFileAtomic(stamp, []byte(cacheRewriteVersion))
+}
+
+const macCachePatchVersion = "mac-2\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune
+
+func refreshMacCachePatches(root string) error {
+	if !isMac(root) {
+		return nil
+	}
+	var dir string
+	for _, rel := range []string{
+		"System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+		"System/Library/dyld",
+	} {
+		cand := filepath.Join(root, rel)
+		if _, err := os.Stat(filepath.Join(cand, "dyld_shared_cache_arm64e")); err == nil {
+			dir = cand
+			break
+		}
+	}
+	if dir == "" {
+		return nil
+	}
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+	if b, err := os.ReadFile(stamp); err == nil && string(b) == macCachePatchVersion {
+		return nil
+	}
+	if err := patchCache(dir); err != nil {
+		return err
+	}
+	if err := repairMacOSData(root); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(stamp, []byte(macCachePatchVersion))
 }
 
 // cloneCache puts the firmware's cache files from src into dir, as clones where the file

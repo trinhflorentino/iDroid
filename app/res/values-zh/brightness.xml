@@ -1,0 +1,5 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="panel_brightness">iDroid 亮度</string>
+    <string name="panel_brightness_follow">跟随系统亮度</string>
+</resources>

@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zmxnpquryet-gif <270620095+zmxnpquryet-gif@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 01:42:21 +0900
+Subject: [PATCH] Android: defer compute pipeline Vulkan creation to first
+ dispatch
+
+On Android, iOS daemons such as cameracaptured eagerly create thousands of
+compute pipeline states at boot that they never dispatch. Calling
+vkCreateShaderModule and vkCreateComputePipelines up front via
+RtComputePipeline::finish() for every one of them explodes mobile Vulkan
+driver RSS (measured on SM-S731N / Xclipse 940: libgpuhost.so jumped from
+55 MB to 1,421 MB in 10 seconds and tripped Android LMK).
+
+Skip eager finish_pipeline() for compute pipelines on Android so driver
+creation happens lazily in prepare_dispatch / first dispatch (which the
+runtime already supports). Measured on SM-S731N: peak libgpuhost.so RSS
+drops from 1,421 MB to 142 MB (37 MB idle) with Camera preview working.
+
+Upstream-Status: Pending
+Signed-off-by: zmxnpquryet-gif <270620095+zmxnpquryet-gif@users.noreply.github.com>
+---
+ .../src/rt_platform/pipeline.rs               | 38 +++++++++++++++++--
+ 1 file changed, 34 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+index 09765a2dd6ad301d940b881edf461b5677e8b54c..287c6e0c05517bea5fb944f1ef45b9d30f9b1801 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+@@ -661,7 +661,20 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
+     /// here, a Vulkan one, as its text ([`finished`]): rt keeps nothing, and the state's first
+     /// dispatch makes the pipeline again.
+     fn finish(&self) -> Result<(), String> {
+-        finished(self.rt.finish_pipeline())
++        // On Android, iOS daemons such as cameracaptured eagerly create thousands of
++        // compute pipeline states at startup that are never dispatched. Calling
++        // vkCreateShaderModule + vkCreateComputePipelines up front for every one of
++        // them explodes mobile Vulkan driver RSS (measured >1.4 GB on Xclipse 940)
++        // and trips Android LMK. Defer compute pipeline driver creation to first
++        // dispatch / pre-pass (`prepare_dispatch`), which already handles it.
++        #[cfg(target_os = "android")]
++        {
++            Ok(())
++        }
++        #[cfg(not(target_os = "android"))]
++        {
++            finished(self.rt.finish_pipeline())
++        }
+     }
+ }
+ 
+@@ -1123,9 +1136,26 @@ mod tests {
+         let tiles = state(&read);
+         assert_eq!(made(), before, "the state's make made a VkPipeline");
+         assert_eq!(tiles.finish(), Ok(()));
+-        assert_eq!(made(), (before.0 + 1, before.1 + 1));
+-        assert_eq!(tiles.finish(), Ok(()));
+-        assert_eq!(made(), (before.0 + 1, before.1 + 1));
++        #[cfg(target_os = "android")]
++        {
++            assert_eq!(
++                made(),
++                before,
++                "Android defers compute pipeline creation past finish"
++            );
++            let grid = Dispatch::Threadgroups(MtlSize::new(2, 1, 1));
++            let threads = MtlSize::new(32, 1, 1);
++            tiles.prepare_dispatch(grid, threads, &[], IMAGEBLOCK_UNSET);
++            assert_eq!(made(), (before.0 + 1, before.1));
++            tiles.prepare_dispatch(grid, threads, &[], IMAGEBLOCK_UNSET);
++            assert_eq!(made(), (before.0 + 1, before.1));
++        }
++        #[cfg(not(target_os = "android"))]
++        {
++            assert_eq!(made(), (before.0 + 1, before.1 + 1));
++            assert_eq!(tiles.finish(), Ok(()));
++            assert_eq!(made(), (before.0 + 1, before.1 + 1));
++        }
+ 
+         let observing = state(&function(TGSTATIC, "tg_static"));
+         let before = made();

@@ -18,6 +18,50 @@ import java.util.Locale;
  * iOS if it is not running) and has it installed (Installer). Nothing of its own shows.
  */
 public final class InstallActivity extends Activity {
+    private static final int PICK_IPA = 0x4950;
+
+    static void pick(Activity source) {
+        // Providers disagree on the MIME type of an IPA. Check the name and contents as for shared files.
+        Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                .setType("*/*");
+        try {
+            source.startActivityForResult(pick, PICK_IPA);
+        } catch (android.content.ActivityNotFoundException e) {
+            Toast.makeText(source, R.string.ipa_no_picker, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    static void picked(Activity source, int request, int result, Intent data) {
+        if (request != PICK_IPA || result != RESULT_OK) return;
+        ArrayList<Uri> selected = new ArrayList<>();
+        if (data != null && data.getClipData() != null) {
+            ClipData clip = data.getClipData();
+            for (int i = 0; i < clip.getItemCount(); ++i) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null && "content".equals(uri.getScheme()) && !selected.contains(uri)) selected.add(uri);
+            }
+        } else if (data != null && data.getData() != null && "content".equals(data.getData().getScheme())) {
+            selected.add(data.getData());
+        }
+        if (selected.isEmpty()) {
+            Toast.makeText(source, R.string.ipa_invalid_selection, Toast.LENGTH_LONG).show();
+            return;
+        }
+        Intent open = new Intent(source, InstallActivity.class)
+                .setAction(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, selected)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        ClipData grants = ClipData.newRawUri(null, selected.get(0));
+        for (int i = 1; i < selected.size(); i++) grants.addItem(new ClipData.Item(selected.get(i)));
+        open.setClipData(grants);
+        try {
+            source.startActivity(open);
+        } catch (SecurityException e) {
+            Toast.makeText(source, R.string.ipa_invalid_selection, Toast.LENGTH_LONG).show();
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -26,8 +70,8 @@ public final class InstallActivity extends Activity {
             Toast.makeText(this, R.string.ipa_no_ios, Toast.LENGTH_LONG).show();
             return;
         }
-        // Apps are the iPhone's: its installer daemon takes them, and a watch has none.
-        if (Device.current(this) != Device.PHONE) {
+        // Apps are the iPhone's and the iPad's: their installer daemon takes them, and a watch has none.
+        if (!Device.current(this).ios()) {
             Toast.makeText(this, R.string.ipa_phone_only, Toast.LENGTH_LONG).show();
             return;
         }

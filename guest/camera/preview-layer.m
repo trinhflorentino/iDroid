@@ -9,10 +9,6 @@ extern OSStatus BWCMSampleBufferCreateCopyWithNewPixelBuffer(
     CMSampleBufferRef sample, CVPixelBufferRef image, CMVideoFormatDescriptionRef *format,
     CMSampleBufferRef *copy);
 
-@interface NSObject (IDroidCaptureSink)
-- (NSString *)sinkID;
-@end
-
 @interface IDroidPreviewConverter : NSObject {
   VTPixelTransferSessionRef _transfer;
   CVPixelBufferPoolRef _pool;
@@ -64,7 +60,7 @@ static char converterKey;
 
 static void renderPreview(id sink, SEL selector, CMSampleBufferRef sample, id input) {
   CMSampleBufferRef copy = NULL;
-  if ([[sink sinkID] hasPrefix:@"<AVSpatialOverCaptureVideoPreviewLayer-"] && sample) {
+  if (sample) {
     CVPixelBufferRef source = CMSampleBufferGetImageBuffer(sample);
     OSType format = source ? CVPixelBufferGetPixelFormatType(source) : 0;
     if (format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
@@ -84,9 +80,12 @@ static void renderPreview(id sink, SEL selector, CMSampleBufferRef sample, id in
 
 // Primary preview, thumbnails and capture outputs share upstream buffers. Convert
 // at the image queue boundary so the compositor can keep its normal wallpaper path.
+// Every image queue sink is converted, not only the stock Camera's preview layer
+// (AVSpatialOverCaptureVideoPreviewLayer): another app's preview layer (Magnifier, the
+// document scanner) is a sink with another ID, and drew the NV12 buffer black.
 __attribute__((constructor)) static void installPreviewConversion(void) {
   Class sink = NSClassFromString(@"BWImageQueueSinkNode");
   Method render = class_getInstanceMethod(sink, NSSelectorFromString(@"renderSampleBuffer:forInput:"));
-  if (render && class_getInstanceMethod(sink, @selector(sinkID)))
+  if (render)
     renderSample = (void *)method_setImplementation(render, (IMP)renderPreview);
 }

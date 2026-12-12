@@ -38,22 +38,23 @@ on:
 
 permissions: {}
 
-# Sweeps all look at every open pull request, so one running and one waiting are enough: a
-# newer one takes the waiting one's place (GitHub cancels it), which loses nothing. A run by
-# hand for one pull request waits in a group of its own, and so does a run that APK's push
-# or tag started: it only skips below, and must not take a waiting sweep's place.
-concurrency:
-  group: >-
-    pr-review-run-${{ inputs.pr_number
-    || (github.event_name == 'workflow_run' && github.event.workflow_run.event != 'pull_request' && github.run_id)
-    || 'sweep' }}
-  cancel-in-progress: false
-
 jobs:
   discover:
     # APK also runs on pushes and tags; only a pull request's run brings something to review.
     if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
+    # Only the search runs one sweep at a time, not the reviews it starts: a sweep's reviews
+    # must not keep the next sweep from finding a pull request opened since. Sweeps all look
+    # at every open pull request, so one searching and one waiting are enough: a newer one
+    # takes the waiting one's place (GitHub cancels it), which loses nothing. A run by hand
+    # for one pull request waits in a group of its own, and so does a run that APK's push or
+    # tag started: it only skips here, and must not take a waiting sweep's place.
+    concurrency:
+      group: >-
+        pr-review-discover-${{ inputs.pr_number
+        || (github.event_name == 'workflow_run' && github.event.workflow_run.event != 'pull_request' && github.run_id)
+        || 'sweep' }}
+      cancel-in-progress: false
     permissions:
       contents: read
       pull-requests: read
@@ -90,6 +91,8 @@ jobs:
         pr_number: ${{ fromJson(needs.discover.outputs.prs) }}
     # One review of a pull request at a time: two sweeps (or a sweep and a run by hand) that
     # pick the same one run in turn, and the second finds the first one's review and stops.
+    # A sweep that searches while a review is still running picks that pull request again,
+    # so this happens often; of several waiting for the same one GitHub keeps the newest.
     concurrency:
       group: pr-review-${{ matrix.pr_number }}
       cancel-in-progress: false
@@ -115,6 +118,9 @@ jobs:
         env:
           REVIEW_BOT_LOGINS: ${{ vars.REVIEW_BOT_LOGINS }}
           PR_NUMBER: ${{ matrix.pr_number }}
+          # A sweep may have selected this pull request before another run's review of it
+          # failed; only a run by hand for it goes on after codex-review:error.
+          RETRY_ERROR: ${{ inputs.pr_number && 'true' || 'false' }}
         with:
           script: |
             const { prepareReview } = require('./.github/scripts/pr-review.cjs');

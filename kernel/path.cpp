@@ -2,7 +2,14 @@
 
 #include "path.h"
 
+#include <cerrno>
 #include <cstdio>
+#include <fcntl.h>
+#include <string>
+#include <string_view>
+#include <sys/file.h>
+#include <sys/syscall.h>
+#include <sys/xattr.h>
 #include <cstdlib>
 
 #include <cstring>
@@ -145,6 +152,95 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
   if (!to_host(out, host_out)) return darwin::ENAMETOOLONG_;
   ILOG(kPath, "path %s -> %s", guest, host_out);
   return 0;
+}
+
+namespace {
+
+bool network_cache_link(const char* src, const char* dst) {
+  const char* cache = strstr(src, "/NetworkCache/");
+  const char* blobs = cache ? strstr(cache, "/Blobs/") : nullptr;
+  if (!blobs || strncmp(src, dst, blobs - src)) return false;
+  std::string_view record(dst + (blobs - src));
+  return record.starts_with("/Records/") && record.ends_with("-blob");
+}
+
+// WebKit counts each immutable body once via Blobs and deletes it when only
+// that name remains. Android can deny hard links, so give the hash and records
+// aliases to one file outside WebKit's non-recursive scan of Blobs.
+int publish_blob(int fd, const char* src, const char* dst) {
+  std::string body = src;
+  uint32_t links = 1;
+  if (body.find("/Blobs/.idroid/") != std::string::npos) {
+    if (fgetxattr(fd, darwin::kBlobLinks, &links, sizeof links) != sizeof links) return EIO;
+  } else {
+    struct stat st;
+    if (fstat(fd, &st)) return errno;
+    if (!S_ISREG(st.st_mode) || st.st_nlink != 1) return EACCES;
+    std::string parent = body.substr(0, body.rfind('/') + 1);
+    std::string dir = parent + ".idroid";
+    std::string target = ".idroid/" + std::to_string(st.st_ino);
+    body = parent + target;
+    if (mkdir(dir.c_str(), 0700) && errno != EEXIST) return errno;
+    if (lstat(dir.c_str(), &st) || !S_ISDIR(st.st_mode)) return ENOTDIR;
+    if (fsetxattr(fd, darwin::kBlobLinks, &links, sizeof links, 0)) return errno;
+    // Exchange the file and its alias without a window where the hash is missing.
+    if (symlink(target.c_str(), body.c_str())) return errno;
+    if (syscall(SYS_renameat2, AT_FDCWD, src, AT_FDCWD, body.c_str(), 2 /*RENAME_EXCHANGE*/)) {
+      int error = errno;
+      unlink(body.c_str());
+      return error;
+    }
+  }
+  if (symlink(body.c_str() + g_root_len, dst)) return errno;
+  ++links;
+  if (!fsetxattr(fd, darwin::kBlobLinks, &links, sizeof links, 0)) return 0;
+  int error = errno;
+  unlink(dst);
+  return error;
+}
+
+}  // namespace
+
+int link_fallback(const char* src, const char* dst, int error) {
+  if (error != EACCES && error != EPERM) return error;
+  if (strncmp(src, g_root, g_root_len) || !network_cache_link(src, dst)) return error;
+  struct stat st;
+  if (!lstat(dst, &st)) return EEXIST;
+  int fd = open(src, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return errno;
+  error = flock(fd, LOCK_EX) ? errno : publish_blob(fd, src, dst);
+  close(fd);
+  return error;
+}
+
+int unlink_file(const char* name) {
+  if (!strstr(name, "/NetworkCache/") || strncmp(name, g_root, g_root_len) ||
+      (!strstr(name, "/Blobs/") && !std::string_view(name).ends_with("-blob")))
+    return unlink(name);
+  char body[kMax];
+  if (resolve(name + g_root_len, true, body) || !strcmp(body, name)) return unlink(name);
+  const char* backing = strstr(body, "/Blobs/.idroid/");
+  if (!backing || strncmp(body, name, backing - body)) return unlink(name);
+  int fd = open(body, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) return errno == ENOENT ? unlink(name) : -1;
+  uint32_t links;
+  int error = 0;
+  if (flock(fd, LOCK_EX)) error = errno;
+  else if (fgetxattr(fd, darwin::kBlobLinks, &links, sizeof links) != sizeof links || !links) {
+    error = unlink(name) ? errno : 0;
+  } else {
+    --links;
+    if (fsetxattr(fd, darwin::kBlobLinks, &links, sizeof links, 0)) error = errno;
+    else if (unlink(name)) {
+      error = errno;
+      ++links;
+      fsetxattr(fd, darwin::kBlobLinks, &links, sizeof links, 0);
+    } else if (!links && unlink(body)) error = errno;
+  }
+  close(fd);
+  if (!error) return 0;
+  errno = error;
+  return -1;
 }
 
 }  // namespace idroid::path

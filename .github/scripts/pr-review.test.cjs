@@ -488,6 +488,7 @@ test('a new review clears only the previous verdict label, then sets the new one
     const h = harness(t);
     h.state.pull.labels = [{ name: label('pass') }, { name: 'cold-review-clean' }, { name: label('error') }];
     h.state.existingLabels = new Set(Object.values(VERDICT_LABELS).map(item => item.name));
+    h.env.RETRY_ERROR = 'true';
     await h.prepare();
     assert.deepEqual(h.labels(), ['cold-review-clean']);
     const value = result();
@@ -536,6 +537,21 @@ test('a failed review is labeled only while its inputs are still current', async
     h.state.pull.labels = [];
     h.state.pull.head.sha = 'c'.repeat(40);
     assert.equal((await h.markError()).skipped, true);
+    assert.deepEqual(h.labels(), []);
+});
+
+test('an error label set after discovery stops a sweep, not a run by hand for the pull request', async t => {
+    const h = harness(t);
+    h.state.pull.labels = [{ name: label('error') }];
+    const skipped = await h.prepare();
+    assert.equal(skipped.skipped, true);
+    assert.match(skipped.reason, /codex-review:error/);
+    assert.equal(h.state.outputs.should_review, 'false');
+    assert.deepEqual(h.labels(), [label('error')]);
+
+    h.env.RETRY_ERROR = 'true';
+    await h.prepare();
+    assert.equal(h.state.outputs.should_review, 'true');
     assert.deepEqual(h.labels(), []);
 });
 

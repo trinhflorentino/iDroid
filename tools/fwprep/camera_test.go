@@ -21,7 +21,15 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 	for _, name := range []string{"Back Camera", "Front Camera"} {
 		devices = append(devices, map[string]any{"uniqueName": name, "MultiStream": map[string]any{"AVCaptureSessionPresets": map[string]any{"Common": map[string]any{}, "Photo": map[string]any{}, "Video": map[string]any{}}}})
 	}
-	if err := writePlist(profilePath, map[string]any{"AVCaptureDevices": devices}); err != nil {
+	if err := writePlist(profilePath, map[string]any{
+		"AVCaptureDevices": devices,
+		"AVCaptureDeviceCommonSettings": map[string]any{
+			"initialMemoryPoolSizeDistributionsMB": map[string]any{"Default": 100, "RealTime": 200, "WriteCombine": 50},
+			"BackgroundBlurSupported":              true,
+			"SemanticRenderingVersion":             3,
+			"softISPSupported":                     true,
+		},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	tree := filepath.Join(t.TempDir(), "DeviceTree")
@@ -95,6 +103,11 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 	}
 	if len(got["AVCaptureDevices"].([]any)) != 2 {
 		t.Fatal("upgrade lost the front camera")
+	}
+	common := got["AVCaptureDeviceCommonSettings"].(map[string]any)
+	pools := common["initialMemoryPoolSizeDistributionsMB"].(map[string]any)
+	if pools["RealTime"] != uint64(24) || common["BackgroundBlurSupported"] != false || common["SemanticRenderingVersion"] != uint64(0) {
+		t.Fatalf("common camera settings not trimmed: %#v", common)
 	}
 	for _, class := range []string{"AppleCamera", "AppleM2ScalerCSCDriver"} {
 		if !bytes.Contains(first, []byte(class)) {

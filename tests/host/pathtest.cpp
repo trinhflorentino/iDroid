@@ -4,10 +4,12 @@
 // looked up inside a directory, as XNU's namei does, so a path prefix that is a file is
 // ENOTDIR and one that is not there ENOENT; symbolic links are resolved before them.
 //   scripts/test-host.sh
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -51,6 +53,38 @@ static void expect(const char* path, int want, const char* host_want = nullptr, 
   }
 }
 
+// Linux CI normally permits link(2). Exercise the same fallback as a denied Android link.
+static bool cache_links() {
+  std::string cache = std::string(path::root()) + "/NetworkCache";
+  std::string blobs = cache + "/Blobs", records = cache + "/Records";
+  std::string hash = blobs + "/hash", record = records + "/key-blob", other = records + "/other-blob";
+  if (mkdir(cache.c_str(), 0700) || mkdir(blobs.c_str(), 0700) || mkdir(records.c_str(), 0700)) return false;
+  FILE* f = fopen(hash.c_str(), "w");
+  if (!f) return false;
+  fputs("body", f);
+  fclose(f);
+
+  char body[path::kMax];
+  auto check = [&](const char* guest, unsigned links) {
+    struct stat st;
+    if (path::resolve(guest, true, body) || stat(body, &st)) return false;
+    darwin::apply_guest_mode(st, body, -1);
+    return st.st_nlink == links && st.st_size == 4;
+  };
+  const char* source = "/NetworkCache/Blobs/hash";
+  bool ok = path::link_fallback(hash.c_str(), record.c_str(), EACCES) == 0 && check(source, 2);
+  if (ok) ok = path::link_fallback(body, other.c_str(), EPERM) == 0 && check(source, 3);
+  if (ok) ok = check("/NetworkCache/Records/key-blob", 3);
+  if (path::unlink_file(record.c_str()) || !check(source, 2)) ok = false;
+  if (path::unlink_file(other.c_str()) || !check(source, 1)) ok = false;
+  if (path::unlink_file(hash.c_str()) || access(body, F_OK) == 0 || errno != ENOENT) ok = false;
+  rmdir((blobs + "/.idroid").c_str());
+  rmdir(blobs.c_str());
+  rmdir(records.c_str());
+  rmdir(cache.c_str());
+  return ok;
+}
+
 int main() {
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
@@ -67,6 +101,10 @@ int main() {
   at("/other", p); mkdir(p, 0755);
   at("/link", p); symlink("dir", p);
   path::set_root(root);
+  if (!cache_links()) {
+    fprintf(stderr, "FAIL NetworkCache blob links\n");
+    ++failures;
+  }
 
   // A path through directories: "." and ".." take back what they follow.
   at("/dir/file", want);

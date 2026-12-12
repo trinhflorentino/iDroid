@@ -30,7 +30,13 @@ final class GuestFiles {
     private GuestFiles() { }
 
     static void install(Context c, File root) {
-        if (Device.current(c) != Device.PHONE) {  // the daemons and the driver are built for iOS
+        Device device = Device.current(c);
+        if (device == Device.MAC) {
+            daemonJobs(c, root);
+            timeZone(root);
+            return;
+        }
+        if (!device.ios()) {  // the daemons and the driver are built for iOS
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
             daemonJobs(c, root);
@@ -200,7 +206,7 @@ final class GuestFiles {
      * The package's files under `prefix` into `to`, where they differ; none: nothing.
      * Returns how many files the package has there (0 also when it cannot be read).
      */
-    private static int copy(Context c, String prefix, File to) {
+    static int copy(Context c, String prefix, File to) {
         int files = 0;
         try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
             for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {

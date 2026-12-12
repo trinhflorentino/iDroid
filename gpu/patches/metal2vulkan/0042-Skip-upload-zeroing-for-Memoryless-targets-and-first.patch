@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C3=ACnh?= <trinhnt.tech@gmail.com>
+Date: Sat, 12 Dec 2026 17:21:48 +0700
+Subject: [PATCH] Skip upload zeroing for Memoryless targets and first-use
+ full-clear textures
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Signed-off-by: Trình <trinhnt.tech@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    | 39 +++++++++++
+ .../src/render_encoder.rs                     | 24 +++++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 69 +++++++++++++++++--
+ 3 files changed, 128 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 2264105428cc67bdf82334234e35f8d3346d1af3..f6a66d8cf628de4efbeb88d2a142f52de76612c9 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -294,6 +294,13 @@ pub(crate) struct Building {
+     /// What its commands did to the heap placements with links they touched (`crate::alias`),
+     /// from the first such touch.
+     marks: Option<Box<Marks>>,
++    /// Unhomed images whose very first use in this command buffer is a full-extent `LOAD_OP_CLEAR`
++    /// render pass covering their entire single subresource (eligible to skip upload zeroing at
++    /// commit if no earlier commit touched them).
++    first_clears: Vec<Arc<crate::texture::Image>>,
++    /// Unhomed images touched by this command buffer before any full-extent clear (prevents this
++    /// or any later commit from skipping their upload zeroing).
++    first_touches: Vec<Arc<crate::texture::Image>>,
+ }
+ 
+ /// The push constant bytes a command buffer holds, from offset 0, as its pushes left them.
+@@ -555,6 +562,8 @@ impl CommandBuffer {
+                         tally: Tally::default(),
+                         presents: Vec::new(),
+                         marks: None,
++                        first_clears: Vec::new(),
++                        first_touches: Vec::new(),
+                     }),
+                     ended: None,
+                     times: Times::default(),
+@@ -828,6 +837,8 @@ impl CommandBuffer {
+             handlers,
+             stamps,
+             presents,
++            first_clears,
++            first_touches,
+             ..
+         } = building;
+         state.times.kernel_start = times::host_time();
+@@ -855,6 +866,12 @@ impl CommandBuffer {
+         // One that runs: written into its queue's record for the fault report, under the work
+         // lock the report reads under.
+         if !work.lost() && ended.is_none() {
++            for image in &first_clears {
++                image.skip_zero_if_unused();
++            }
++            for image in &first_touches {
++                image.mark_used();
++            }
+             let tag = self.inner.tag.load(Relaxed);
+             let at = state.times.kernel_start;
+             state.recent = (self.inner.queue.recent).committed(tag, at, &self.inner.binds);
+@@ -1884,11 +1901,33 @@ impl Building {
+         unsafe { self.gpu.kept.render_pipelines.keep(state) }
+     }
+ 
++    /// Notes an unhomed single-subresource image whose very first use in this command buffer is a
++    /// full-extent `LOAD_OP_CLEAR` render pass, eligible to skip redundant upload zeroing at commit
++    /// when no event wait precedes it.
++    pub(crate) fn note_first_clear(&mut self, image: Arc<crate::texture::Image>) {
++        if self.gpu.segments.len() != 1 || !self.gpu.segments[0].waits.is_empty() {
++            return;
++        }
++        if self.first_touches.iter().any(|i| Arc::ptr_eq(i, &image))
++            || self.first_clears.iter().any(|i| Arc::ptr_eq(i, &image))
++        {
++            return;
++        }
++        self.first_clears.push(image);
++    }
++
+     /// Keeps `texture` until the command buffer retires, as Metal's command buffer retains every
+     /// object its encoders bind: each object once, a view apart from its parent. What of it lies
+     /// in memory another API shares is kept by the current segment too, whose `vkQueueSubmit2`
+     /// part hands it over ([`Segment::handed`]).
+     pub(crate) fn keep_texture(&mut self, texture: &Texture) {
++        if let Some(image) = texture.owes_zero_image() {
++            if !self.first_clears.iter().any(|i| Arc::ptr_eq(i, &image))
++                && !self.first_touches.iter().any(|i| Arc::ptr_eq(i, &image))
++            {
++                self.first_touches.push(image);
++            }
++        }
+         if self.gpu.kept.textures.hold(texture) {
+             self.gpu.managed |= texture.managed_over().is_some();
+             if let Some(buffer) = texture.over_buffer() {
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 9c25ef42b2fbe03adf57a647d6d4b209a9922741..8207f86b6f96661999f490e253225b03ca7a3d17 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1223,6 +1223,30 @@ fn begin(
+     // Each attachment's texture, and its view, which the texture evicts only once no command
+     // buffer keeps it. A stencil target that `targets` skips shares the depth target's view.
+     for t in pass.targets() {
++        if t.stand_in.is_none() && t.texture.is_root_texture() {
++            if let Some(image) = t.texture.owes_zero_image() {
++                let td = t.texture.descriptor();
++                let whole_image = td.texture_type == crate::TextureType::Type2D
++                    && td.mipmap_level_count == 1
++                    && td.array_length == 1
++                    && td.depth == 1
++                    && pass.reach == [td.width, td.height];
++                let clears_all_aspects = if t.attachment.aspects == vk::ImageAspectFlags::COLOR {
++                    t.load == vk::AttachmentLoadOp::CLEAR
++                } else {
++                    let d_ok = !t.attachment.aspects.contains(vk::ImageAspectFlags::DEPTH)
++                        || (pass.depth.as_ref())
++                            .is_some_and(|d| d.load == vk::AttachmentLoadOp::CLEAR);
++                    let s_ok = !t.attachment.aspects.contains(vk::ImageAspectFlags::STENCIL)
++                        || (pass.stencil.as_ref())
++                            .is_some_and(|s| s.load == vk::AttachmentLoadOp::CLEAR);
++                    d_ok && s_ok
++                };
++                if whole_image && clears_all_aspects {
++                    building.note_first_clear(image);
++                }
++            }
++        }
+         building.keep_texture(&t.texture);
+         building.hold_attachment_view(&t.attachment);
+         if let Some(y) = &t.ycbcr {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index ed041ca4bb60760494f67b6eea2ec027aae1afa0..bcaa1a99aa7f1445b06da6405a07ab8b70717927 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -701,6 +701,13 @@ pub(crate) struct Image {
+     /// How the move home zeroes it, for an image the runtime places for a texture of its own
+     /// (`Source::Plain` and `Source::Managed`); `None` for every other image.
+     zero: Option<Zero>,
++    /// Whether any committed command buffer or upload has already used this image; once set,
++    /// `skip_zero` can no longer be armed.
++    used: AtomicBool,
++    /// Set at commit when this image's first committed GPU use is a full-extent `LOAD_OP_CLEAR`
++    /// render pass covering its entire single subresource, allowing `homing()` to skip the
++    /// redundant `vkCmdClearColorImage`/`vkCmdClearDepthStencilImage` upload clear.
++    skip_zero: AtomicBool,
+     /// The mark of the last release of a texture over it, its own or a view's ([`TextureInner`]'s
+     /// drop): what the work that could reach it through their views and set 1 had committed by
+     /// then. Its release waits for that, not for the commits made by the time its last holder,
+@@ -1131,6 +1138,24 @@ impl Image {
+         !self.homed.load(Ordering::Relaxed)
+     }
+ 
++    /// Whether this image still owes an initial zeroing clear and has not been used yet.
++    pub(crate) fn owes_zero(&self) -> bool {
++        self.zero.is_some() && !self.used.load(Ordering::Relaxed)
++    }
++
++    /// Marks this image as used so no later commit may skip its initial zeroing clear.
++    pub(crate) fn mark_used(&self) {
++        self.used.store(true, Ordering::Release);
++    }
++
++    /// If no earlier committed command buffer or upload has used this image, marks it used and
++    /// skips its redundant initial zeroing clear (its first GPU use clears every texel).
++    pub(crate) fn skip_zero_if_unused(&self) {
++        if !self.used.swap(true, Ordering::AcqRel) {
++            self.skip_zero.store(true, Ordering::Release);
++        }
++    }
++
+     /// The image's move from the layout it is made in to its home layout, where no upload has
+     /// recorded it yet: recorded once, by the upload that is to hold the image (a drawable's once
+     /// for each acquire, [`Work::home`](crate::submit::Work::home)), with its zeroing between
+@@ -1141,6 +1166,7 @@ impl Image {
+         if self.surface() || self.homed.swap(true, Ordering::Relaxed) {
+             return None;
+         }
++        self.used.store(true, Ordering::Release);
+         // A drawable's image moves home at each acquire: from the present layout after a present.
+         // The consumer waited for the acquire's fence, so the presentation engine's reads are
+         // done and nothing earlier needs waiting for.
+@@ -1156,7 +1182,10 @@ impl Image {
+             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+             .image(self.image)
+             .subresource_range(whole(self.aspects));
+-        let Some(zero) = self.zero else {
++        let Some(zero) = self
++            .zero
++            .filter(|_| !self.skip_zero.load(Ordering::Acquire))
++        else {
+             let first = barrier
+                 .src_stage_mask(vk::PipelineStageFlags2::NONE)
+                 .src_access_mask(vk::AccessFlags2::NONE)
+@@ -1351,6 +1380,8 @@ impl Image {
+             homed: AtomicBool::new(false),
+             released: Mutex::new(None),
+             zero: None,
++            used: AtomicBool::new(true),
++            skip_zero: AtomicBool::new(false),
+             imported: None,
+             drawable: None,
+             plane: None,
+@@ -2070,6 +2101,8 @@ impl Device {
+             released: Mutex::new(None),
+             imported: None,
+             zero: None,
++            used: AtomicBool::new(true),
++            skip_zero: AtomicBool::new(false),
+             drawable: Some(Drawable {
+                 turn: Mutex::new(Turn::New),
+                 from_present: AtomicBool::new(false),
+@@ -2249,7 +2282,10 @@ impl Device {
+                     }
+                     _ => Bind::Pooled,
+                 };
+-                let zeroed = matches!(source, Source::Plain | Source::Managed(..));
++                let memoryless_target = d.storage_mode == StorageMode::Memoryless
++                    && d.usage == TextureUsage::RENDER_TARGET;
++                let zeroed =
++                    matches!(source, Source::Plain | Source::Managed(..)) && !memoryless_target;
+                 Some(second_plane(core, &d, &shape, &second, bind, zeroed)?)
+             }
+             None => None,
+@@ -2310,8 +2346,11 @@ impl Device {
+         };
+         let (mut named, mut first, mut home) = (named, first, home);
+         // A texture the runtime places reads zero until written ([`Zero`]): not one in a heap's
+-        // memory or over a buffer's bytes.
+-        let placed = matches!(source, Source::Plain | Source::Managed(..));
++        // memory, over a buffer's bytes, or a Memoryless render target (which Metal disallows
++        // blitting or viewing and whose render passes clear on load or DontCare).
++        let memoryless_target =
++            d.storage_mode == StorageMode::Memoryless && d.usage == TextureUsage::RENDER_TARGET;
++        let placed = matches!(source, Source::Plain | Source::Managed(..)) && !memoryless_target;
+         // Over an import in place, the import's buffer and the image's offset in it.
+         let mut acquired = None;
+         // In place, where its linear image takes the attachment usage for resolves, the bytes
+@@ -2523,6 +2562,8 @@ impl Device {
+             homed: AtomicBool::new(unmoved),
+             released: Mutex::new(None),
+             zero,
++            used: AtomicBool::new(zero.is_none()),
++            skip_zero: AtomicBool::new(false),
+             drawable: None,
+             plane,
+             _under: block,
+@@ -4643,6 +4684,8 @@ fn second_plane(
+         homed: AtomicBool::new(false),
+         released: Mutex::new(None),
+         zero: zeroed.then(|| Zero::of(plan, d.mipmap_level_count, shape)),
++        used: AtomicBool::new(!zeroed),
++        skip_zero: AtomicBool::new(false),
+         imported: None,
+         drawable: None,
+         plane: None,
+@@ -7053,6 +7096,22 @@ pub(crate) trait TextureObject {
+         self.object().imaged().image
+     }
+ 
++    /// Its backing [`Image`] where it still owes an initial zeroing clear and has no second plane.
++    fn owes_zero_image(&self) -> Option<Arc<Image>> {
++        let inner = self.object();
++        match &inner.body {
++            Body::Image(image) if image.plane.is_none() && image.owes_zero() => {
++                Some(Arc::clone(image))
++            }
++            _ => None,
++        }
++    }
++
++    /// Whether this handle is a root texture (not a [`Texture::new_texture_view`] sub-view).
++    fn is_root_texture(&self) -> bool {
++        self.object().view.is_none()
++    }
++
+     /// Whether it is a texture buffer, whose texels are its buffer's bytes, read through a buffer
+     /// view: no copy, blit, pass or view of an image reaches it.
+     fn texels(&self) -> bool {
+@@ -9620,6 +9679,8 @@ impl Device {
+             released: Mutex::new(None),
+             imported: None,
+             zero: None,
++            used: AtomicBool::new(true),
++            skip_zero: AtomicBool::new(false),
+             drawable: None,
+             plane: None,
+             _under: Some(Under::Surface {

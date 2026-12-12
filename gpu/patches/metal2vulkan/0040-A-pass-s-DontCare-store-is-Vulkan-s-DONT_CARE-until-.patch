@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C3=ACnh?= <trinhnt.tech@gmail.com>
+Date: Fri, 11 Dec 2026 21:57:28 +0700
+Subject: [PATCH] A pass's DontCare store is Vulkan's DONT_CARE until a pass of
+ its texture is interrupted
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Core Animation's compositor attaches two full-screen scratch colours to its
+main pass (an RGBA16Float and an R32Float) that it neither loads nor stores.
+Each was stored all the same, so a tiled GPU (Mali-G68) wrote some 35 MB of
+tiles out for every such pass. A DontCare store, and the samples of a
+MultisampleResolve, are now Vulkan's DONT_CARE. A pass whose rendering the
+encoder ends early and begins again marks such a texture, and its later
+passes store it as before.
+
+iDroid: 612b12e
+Upstream-Status: Pending
+Signed-off-by: Trình <trinhnt.tech@gmail.com>
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       | 34 ++++++++++++++-----
+ .../src/render_encoder.rs                     |  7 ++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 16 +++++++++
+ 3 files changed, 49 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index bad60d2729b171c5399e99f4d9e5ec8c77be5770..d9836a0cd4f71c34c03549a83e10358a7c03102b 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -6,11 +6,13 @@
+ //! level and layer with the identity swizzle, which the texture keeps. Its load actions are
+ //! Vulkan's of the same name: `Load`, `Clear` and `DontCare`; a `Clear` of a unorm, snorm or sRGB
+ //! attachment stores the device's conversion of the clear colour
+-//! ([`PrecisionNote::DeviceColorConversion`], [`RenderPassDescriptor::precision_notes`]). Every
+-//! store action the runtime builds stores: a pass may end its rendering before the encoder ends and
+-//! begin it again, loading what it stored (a memory barrier after a draw that wrote memory, or a
+-//! copy a draw needs first), so a `DontCare` store keeps the texels too, one of the outcomes Metal
+-//! allows. An `Unknown` one, which the encoder sets later, stores too, as Vulkan fixes the store as
++//! ([`PrecisionNote::DeviceColorConversion`], [`RenderPassDescriptor::precision_notes`]). A
++//! `DontCare` store, and the samples of a `MultisampleResolve`, are Vulkan's `DONT_CARE`
++//! (`Target::discards`), so a tiled GPU writes none of their tiles out; but a pass may end its
++//! rendering before the encoder ends and begin it again, loading what it stored (a memory barrier
++//! after a draw that wrote memory, or a copy a draw needs first), and once a texture's pass did,
++//! its passes store it, keeping the texels, one of the outcomes Metal allows. An `Unknown` one,
++//! which the encoder sets later, stores too, as Vulkan fixes the store as
+ //! the rendering begins: on a tile-based device that stores a target Metal would have discarded.
+ //!
+ //! A texture of a format the device samples but does not render, whose word's integer format it
+@@ -117,9 +119,10 @@ pub enum VisibilityResultType {
+ #[non_exhaustive]
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+ pub enum StoreAction {
+-    /// `MTLStoreActionDontCare`: the attachment's texels are undefined after the pass. The
+-    /// runtime keeps them, `VK_ATTACHMENT_STORE_OP_STORE`: a pass that ends its rendering early
+-    /// and begins it again loads what it stored.
++    /// `MTLStoreActionDontCare`: the attachment's texels are undefined after the pass,
++    /// `VK_ATTACHMENT_STORE_OP_DONT_CARE`; where a pass of its texture ended its rendering early
++    /// and began it again, which loads what it stored, `VK_ATTACHMENT_STORE_OP_STORE` (the
++    /// module's documentation).
+     DontCare,
+     /// `MTLStoreActionStore`: the pass's texels are kept, `VK_ATTACHMENT_STORE_OP_STORE`.
+     #[default]
+@@ -772,6 +775,11 @@ pub(crate) struct Target {
+     pub(crate) layout: vk::ImageLayout,
+     pub(crate) load: vk::AttachmentLoadOp,
+     pub(crate) store: vk::AttachmentStoreOp,
++    /// The pass does not keep it (a `DontCare` store, or the samples of a `MultisampleResolve`)
++    /// and stores it `DONT_CARE`: a tiled GPU writes none of its tiles out. Where the encoder ends
++    /// the rendering early its texture is marked, and its passes from then on store it
++    /// (`TextureObject::mark_interrupted`).
++    pub(crate) discards: bool,
+     pub(crate) clear: vk::ClearValue,
+     /// Where its store action resolves, its resolve, boxed: a pass that resolves nothing moves
+     /// no resolve's room.
+@@ -1660,7 +1668,16 @@ fn target(
+     clear: vk::ClearValue,
+     resolve: Option<Box<Resolve>>,
+ ) -> Result<Target, Error> {
++    let action = store;
+     let (load, store) = ops(load, store)?;
++    // What Metal leaves undefined after the pass is not written out, but where a pass of the
++    // texture ended its rendering early, whose begin again loads what the one before stored.
++    let discards = matches!(action, StoreAction::DontCare | StoreAction::MultisampleResolve)
++        && !texture.interrupted();
++    let store = match discards {
++        true => vk::AttachmentStoreOp::DONT_CARE,
++        false => store,
++    };
+     // A colour the pass does not load (`DontCare`) begins cleared to zero bits. A fragment
+     // function may read such a colour (`[[color(n)]]`) before any draw of the pass writes it, and
+     // an Apple GPU answers zeros there, which a program like Core Animation's compositor relies
+@@ -1685,6 +1702,7 @@ fn target(
+         layout,
+         load,
+         store,
++        discards,
+         clear,
+         resolve,
+         stand_in: None,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..9c25ef42b2fbe03adf57a647d6d4b209a9922741 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5468,6 +5468,13 @@ impl RenderCommandEncoder {
+         // into while the encoder holds it.
+         unsafe { self.pass.end(&core.device, self.command) };
+         building.count(Metric::RenderingInterrupts);
++        // What this rendering did not store is lost to the one that begins again; the texture's
++        // later passes store it.
++        let pass = &self.pass;
++        let all = (pass.colors.iter().flatten()).chain(&pass.planes).chain(&pass.depth);
++        for t in all.chain(&pass.stencil).filter(|t| t.discards) {
++            t.texture.mark_interrupted();
++        }
+         let recorded = record(building, core);
+         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
+         // texture until it retires; each attachment stays in the layout the pass renders it in,
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 012f66fa7447d233dd64c376317be9bf3a60f136..ed041ca4bb60760494f67b6eea2ec027aae1afa0 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -442,6 +442,9 @@ impl crate::kept::Handle for Arc<AttachmentView> {
+ struct AttachmentViews {
+     views: Vec<(Arc<AttachmentView>, u64)>,
+     takes: u64,
++    /// A pass that did not keep it (`crate::pass::Target::discards`) ended its rendering early:
++    /// every pass since stores it.
++    interrupted: bool,
+ }
+ 
+ /// The most attachment views `d`'s texture keeps: one for each level and slice a pass renders one
+@@ -8245,6 +8248,19 @@ pub(crate) trait TextureObject {
+         Some((&named.buffer, copy))
+     }
+ 
++    /// Whether a pass that did not keep it ended its rendering early ([`mark_interrupted`]).
++    ///
++    /// [`mark_interrupted`]: TextureObject::mark_interrupted
++    fn interrupted(&self) -> bool {
++        lock(&self.object().attachments).interrupted
++    }
++
++    /// Notes that a pass that did not keep it ended its rendering early: its passes store it from
++    /// now on, so a rendering begun again loads what the one before kept.
++    fn mark_interrupted(&self) {
++        lock(&self.object().attachments).interrupted = true;
++    }
++
+     /// For the device tests: the attachment views it keeps, each its level and first layer in the
+     /// image and its layer count, in no order.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]

@@ -118,6 +118,7 @@ constexpr const char* kModeAttr = "user.idroid.mode";
 }
 
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
+  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
@@ -160,6 +161,7 @@ bool is_immutable_system_path(const char* host_path) {
 }
 
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) {
+  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
@@ -179,8 +181,50 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
   return 0;
 }
 
+bool g_macos_ssv = false;
+
+bool is_macos_sealed_guest_path(const char* guest_path) {
+  if (!g_macos_ssv || !guest_path) return false;
+  auto pfx = [&](const char* s, size_t len) {
+    return strncmp(guest_path, s, len) == 0 && (guest_path[len] == 0 || guest_path[len] == '/');
+  };
+  return (pfx("/System", 7) && !pfx("/System/Volumes/Data", 20)) ||
+         pfx("/usr", 4) || pfx("/bin", 4) || pfx("/sbin", 5);
+}
+
+bool is_macos_sealed_host_path(const char* host_path) {
+  if (!g_macos_ssv || !host_path) return false;
+  const char* root = path::root();
+  size_t rl = path::root_len();
+  if (!rl || strncmp(host_path, root, rl) != 0) return false;
+  const char* rel = host_path + rl;
+  return rel[0] == '/' && is_macos_sealed_guest_path(rel);
+}
+
+bool is_macos_sealed_fd(int fd) {
+  if (!g_macos_ssv || fd < 0) return false;
+  char proc[32], buf[4096];
+  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  ssize_t n = readlink(proc, buf, sizeof buf - 1);
+  if (n <= 0) return false;
+  buf[n] = 0;
+  return is_macos_sealed_host_path(buf);
+}
+
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
-  if (host_path && is_immutable_system_path(host_path)) return 0;
+  char fd_buf[4096];
+  const char* p = host_path;
+  if (!p && fd >= 0) {
+    char proc[32];
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(proc, fd_buf, sizeof fd_buf - 1);
+    if (n > 0) {
+      fd_buf[n] = 0;
+      p = fd_buf;
+    }
+  }
+  if (p && is_macos_sealed_host_path(p)) return 0x00080000u;  // SF_RESTRICTED
+  if (p && is_immutable_system_path(p)) return 0;
   uint32_t flags = 0;
   ssize_t n = fd >= 0 ? fgetxattr(fd, kFlagsAttr, &flags, 4)
                       : (follow ? getxattr(host_path, kFlagsAttr, &flags, 4)
@@ -202,10 +246,14 @@ uint32_t default_owner(const char* host_path, int fd) {
     host_path = buf;
   }
   const char* m = strstr(host_path, "/private/var/mobile");
-  return m && (m[19] == 0 || m[19] == '/') ? 501 : 0;
+  if (m && (m[19] == 0 || m[19] == '/')) return 501;
+  const char* u = strstr(host_path, "/Users/");
+  if (u && u[7] != 0 && strncmp(u + 7, "Shared", 6) != 0) return 501;
+  return 0;
 }
 
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
+  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   uint32_t v[2] = {uid, gid};
   uint32_t def = default_owner(host_path, fd);
   int r;
@@ -235,6 +283,13 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
 
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,
                       bool need_owner, bool need_mode) {
+  // WebKit counts a body once while its Blobs entry has at least one record link.
+  if (host_path && st.st_nlink && S_ISREG(st.st_mode) && strstr(host_path, "/Blobs/.idroid/")) {
+    uint32_t links;
+    ssize_t n = fd >= 0 ? fgetxattr(fd, kBlobLinks, &links, sizeof links)
+                        : lgetxattr(host_path, kBlobLinks, &links, sizeof links);
+    if (n == sizeof links) st.st_nlink = links;
+  }
   if (!need_owner && !need_mode) return;
   if (host_path && is_immutable_system_path(host_path)) {
     if (need_owner) st.st_uid = st.st_gid = 0;

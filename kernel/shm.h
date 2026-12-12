@@ -50,6 +50,9 @@ void wake_all(std::atomic<uint32_t>* word);
 void futex_wake_one(std::atomic<uint32_t>* word);
 void futex_wake_all(std::atomic<uint32_t>* word);
 // Waits while *word == expect; timeout_ns < 0: forever. Returns false on timeout.
-bool wait(std::atomic<uint32_t>* word, uint32_t expect, int64_t timeout_ns);
+// interrupted, when given, says a signal ended the wait (futex EINTR) rather than a
+// wake: the caller decides whether to re-enter or report it, as XNU's abortable waits do.
+bool wait(std::atomic<uint32_t>* word, uint32_t expect, int64_t timeout_ns,
+          bool* interrupted = nullptr);
 
 }  // namespace idroid::shm

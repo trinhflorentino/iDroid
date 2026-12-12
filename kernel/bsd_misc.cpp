@@ -16,6 +16,7 @@
 #include "darwin.h"
 #include "identity.h"
 #include "ipc.h"
+#include "loader.h"
 #include "log.h"
 #include "proc.h"
 #include "shm.h"
@@ -44,6 +45,72 @@ struct PersonaTable {
 PersonaTable* g_personas;
 using proc::kSystemPersona;
 
+// Audit sessions (Security.framework SessionCreate/SessionGetInfo, libbsm audit_get/set_sflags,
+// logind, securityd). Shared across processes so A_GETSINFO_ADDR / A_GETSFLAGS / A_SETSFLAGS
+// and audit_session_join observe the same session table.
+struct AuditSession {
+  bool used;
+  int32_t asid;
+  int32_t auid;
+  uint32_t mask_s, mask_f;
+  uint8_t termid[24];
+  uint64_t flags;
+};
+struct AuditTable {
+  shm::Lock lock;
+  int32_t next_asid;
+  AuditSession sessions[128];
+};
+AuditTable* g_audit;
+
+AuditTable* audit_table() {
+  if (!g_audit) {
+    g_audit = static_cast<AuditTable*>(proc::shared_slot("audit", sizeof(AuditTable)));
+    shm::Hold h(g_audit->lock);
+    if (g_audit->next_asid == 0) {
+      g_audit->next_asid = 100001;
+      auto& s = g_audit->sessions[0];
+      s.used = true;
+      s.asid = 100000;
+      s.auid = -1;
+      s.flags = 0x1;  // AU_SESSION_FLAG_IS_INITIAL
+    }
+  }
+  return g_audit;
+}
+
+AuditSession* audit_find_locked(AuditTable* t, int32_t asid) {
+  for (auto& s : t->sessions)
+    if (s.used && s.asid == asid) return &s;
+  return nullptr;
+}
+
+AuditSession* audit_alloc_locked(AuditTable* t, int32_t asid) {
+  if (auto* s = audit_find_locked(t, asid)) return s;
+  for (auto& s : t->sessions) {
+    if (!s.used) {
+      memset(&s, 0, sizeof s);
+      s.used = true;
+      s.asid = asid;
+      s.auid = -1;
+      return &s;
+    }
+  }
+  return nullptr;
+}
+
+void audit_write_addr(const AuditSession& s, uint8_t* dst, size_t len) {
+  memset(dst, 0, len);
+  if (len >= 4) memcpy(dst + 0, &s.auid, 4);
+  if (len >= 12) {
+    memcpy(dst + 4, &s.mask_s, 4);
+    memcpy(dst + 8, &s.mask_f, 4);
+  }
+  if (len >= 36) memcpy(dst + 12, s.termid, 24);
+  if (len >= 40) memcpy(dst + 36, &s.asid, 4);
+  if (len >= 48) memcpy(dst + 40, &s.flags, 8);
+}
+
 void persona_fill(uint8_t* info, uint32_t id, int32_t type, uint32_t uid, const char* name) {
   memset(info, 0, 348);
   uint32_t v = 2;  // PERSONA_INFO_V2
@@ -70,7 +137,7 @@ PersonaTable* personas() {
       // A watch's launchd spawns nothing into a persona, and its daemons still ask for the
       // caller's (containermanagerd refuses a client without one): there every process is
       // in the kernel's system persona unless it was put in another.
-      if (!identity::phone()) {
+      if (identity::watch()) {
         persona_fill(g_personas->info[2], kSystemPersona, 4 /*PERSONA_SYSTEM*/, 0, "system");
         g_personas->n = 3;
       }
@@ -217,6 +284,13 @@ Sys persona_call(const uint64_t* a) {
 
 }  // namespace
 
+int32_t audit_auid_of(int32_t asid) {
+  auto* t = audit_table();
+  shm::Hold h(t->lock);
+  auto* s = audit_find_locked(t, asid ? asid : 100000);
+  return s ? s->auid : -1;
+}
+
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   switch (n) {
     case B_memorystatus_control: {
@@ -235,7 +309,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
     }
     case B_memorystatus_get_level:
-      if (a[0]) { int32_t lvl = 80; memcpy(gp<uint8_t>(a[0]), &lvl, 4); }
+      if (a[0]) { int32_t lvl = proc::memorystatus_level(); memcpy(gp<uint8_t>(a[0]), &lvl, 4); }
       *out = Sys::ok();
       return true;
     case B_proc_rlimit_control:
@@ -254,11 +328,112 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_coalition_ledger:
     case B_objc_bp_assist_cfg_np:
     case B_pid_shutdown_sockets:
-    case B_auditon:
-    case B_setaudit_addr:
-    case B_audit_session_join:
       *out = Sys::ok(0);
       return true;
+    case B_auditon: {
+      // (cmd, data, length)
+      const int32_t cmd = static_cast<int32_t>(a[0]);
+      const uint32_t len = static_cast<uint32_t>(a[2]);
+      if (cmd == 32 /*A_GETSINFO_ADDR*/) {
+        if (!a[1] || len < 48) { *out = Sys::fail(d::EINVAL_); return true; }
+        int32_t req = 0;
+        memcpy(&req, gp<uint8_t>(a[1]) + 36, 4);
+        auto* t = audit_table();
+        shm::Hold h(t->lock);
+        auto* s = audit_find_locked(t, req ? req : proc::asid());
+        if (!s) { *out = Sys::fail(d::EINVAL_); return true; }
+        audit_write_addr(*s, gp<uint8_t>(a[1]), len);
+        *out = Sys::ok(0);
+        return true;
+      }
+      if (cmd == 39 /*A_GETSFLAGS*/) {
+        if (!a[1] || len < 8) { *out = Sys::fail(d::EINVAL_); return true; }
+        auto* t = audit_table();
+        shm::Hold h(t->lock);
+        auto* s = audit_find_locked(t, proc::asid());
+        uint64_t fl = s ? s->flags : 0;
+        memcpy(gp<uint8_t>(a[1]), &fl, 8);
+        *out = Sys::ok(0);
+        return true;
+      }
+      if (cmd == 40 /*A_SETSFLAGS*/) {
+        if (!a[1] || len < 8) { *out = Sys::fail(d::EINVAL_); return true; }
+        uint64_t fl = 0;
+        memcpy(&fl, gp<uint8_t>(a[1]), 8);
+        auto* t = audit_table();
+        shm::Hold h(t->lock);
+        auto* s = audit_alloc_locked(t, proc::asid());
+        if (s) s->flags = fl;
+        *out = Sys::ok(0);
+        return true;
+      }
+      if (cmd == 28 /*A_GETPINFO_ADDR*/) {
+        if (!a[1] || len < 44) { *out = Sys::fail(d::EINVAL_); return true; }
+        int32_t pid = 0;
+        memcpy(&pid, gp<uint8_t>(a[1]), 4);
+        int32_t id = proc::asid_of_pid(pid);
+        auto* t = audit_table();
+        shm::Hold h(t->lock);
+        auto* s = audit_find_locked(t, id);
+        if (!s) { *out = Sys::fail(d::EINVAL_); return true; }
+        audit_write_addr(*s, gp<uint8_t>(a[1]) + 4, len - 4);
+        *out = Sys::ok(0);
+        return true;
+      }
+      *out = Sys::ok(0);
+      return true;
+    }
+    case B_setaudit_addr: {
+      if (!a[0] || a[1] < 48) { *out = Sys::fail(d::EINVAL_); return true; }
+      const uint8_t* src = gp<uint8_t>(a[0]);
+      int32_t auid = -1, req_asid = 0;
+      uint32_t ms = 0, mf = 0;
+      uint64_t flags = 0;
+      memcpy(&auid, src + 0, 4);
+      memcpy(&ms, src + 4, 4);
+      memcpy(&mf, src + 8, 4);
+      memcpy(&req_asid, src + 36, 4);
+      memcpy(&flags, src + 40, 8);
+      auto* t = audit_table();
+      int32_t new_asid = 0;
+      {
+        shm::Hold h(t->lock);
+        if (req_asid == -1 /*AU_ASSIGN_ASID*/) new_asid = t->next_asid++;
+        else if (req_asid == 0) new_asid = proc::asid();
+        else new_asid = req_asid;
+        auto* s = audit_alloc_locked(t, new_asid);
+        if (!s) { *out = Sys::fail(d::ENOMEM_); return true; }
+        s->auid = auid;
+        s->mask_s = ms;
+        s->mask_f = mf;
+        memcpy(s->termid, src + 12, 24);
+        s->flags = flags;
+      }
+      proc::set_asid(new_asid);
+      *out = Sys::ok(0);
+      return true;
+    }
+    case B_identitysvc:
+      // KAUTH_EXTLOOKUP_REGISTER (0) / RESULT (1): succeed; WORKER (2): block idle
+      // waiting for kernel identity requests (none are generated here).
+      if (a[0] == 2) {
+        uint32_t never = 0;
+        syscall(SYS_futex, &never, 128 /*FUTEX_WAIT_PRIVATE*/, 0, nullptr);
+        *out = Sys::fail(d::EINTR_);
+      } else {
+        *out = Sys::ok(0);
+      }
+      return true;
+    case B_audit_session_join: {
+      uint64_t asid = 0;
+      if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &asid) == mig::Kobj::kAuditSession && asid) {
+        proc::set_asid(static_cast<int32_t>(asid));
+        *out = Sys::ok(asid);
+      } else {
+        *out = Sys::ok(static_cast<uint64_t>(proc::asid()));
+      }
+      return true;
+    }
     case B_work_interval_ctl: {
       // (operation, id, arg, len). Work intervals tell the scheduler about deadlines;
       // nothing is scheduled by them here. They exist as objects: a joinable one is a
@@ -342,13 +517,43 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = fileport_makefd(static_cast<uint32_t>(a[0]));
       return true;
     case B_csrctl:
-      *out = Sys::fail(d::EPERM_);    // all protections on
+      // Real XNU with SIP enabled: GET_ACTIVE_CONFIG (1) reports config=0 (all protections
+      // active); CHECK (0) and all other ops return EPERM.
+      if (a[0] == 1 /*CSR_SYSCALL_GET_ACTIVE_CONFIG*/ && a[1] && a[2] >= 4) {
+        uint32_t cfg = 0;
+        memcpy(gp<uint8_t>(a[1]), &cfg, 4);
+        *out = Sys::ok(0);
+      } else {
+        *out = Sys::fail(d::EPERM_);  // all protections on
+      }
       return true;
     case B_audit_session_self:
-      *out = Sys::ok(0);              // MACH_PORT_NULL: no audit sessions
+      *out = Sys::ok(ipc::kobject_port(mig::Kobj::kAuditSession, static_cast<uint64_t>(proc::asid())));
       return true;
+    case B_audit_session_port: {
+      if (!a[1]) { *out = Sys::fail(d::EFAULT_); return true; }
+      int32_t req = static_cast<int32_t>(a[0]);
+      uint64_t asid = (req > 0) ? static_cast<uint64_t>(req) : static_cast<uint64_t>(proc::asid());
+      uint32_t port = ipc::kobject_port(mig::Kobj::kAuditSession, asid);
+      memcpy(gp<uint8_t>(a[1]), &port, 4);
+      *out = Sys::ok(0);
+      return true;
+    }
     case B_getaudit_addr:
-      if (a[0] && a[1]) memset(gp<uint8_t>(a[0]), 0, a[1]);
+      if (a[0] && a[1]) {
+        auto* t = audit_table();
+        shm::Hold h(t->lock);
+        auto* s = audit_find_locked(t, proc::asid());
+        if (s) {
+          audit_write_addr(*s, gp<uint8_t>(a[0]), a[1]);
+        } else {
+          memset(gp<uint8_t>(a[0]), 0, a[1]);
+          if (a[1] >= 40) {
+            int32_t id = proc::asid();
+            memcpy(gp<uint8_t>(a[0]) + 36, &id, 4);
+          }
+        }
+      }
       *out = Sys::ok();
       return true;
     case B_kas_info:

@@ -120,7 +120,7 @@ final class UpdateCheck {
         ScrollView scroll = new ScrollView(a);
         scroll.addView(notes);
 
-        AlertDialog.Builder b = new AlertDialog.Builder(a, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        AlertDialog.Builder b = new AlertDialog.Builder(a, R.style.Idroid_Dialog)
                 .setTitle(a.getString(R.string.update_title, r.version, currentVersion(a)))
                 .setView(scroll);
         if (atLaunch) {

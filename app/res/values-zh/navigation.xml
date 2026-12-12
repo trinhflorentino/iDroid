@@ -1,0 +1,20 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="nav_wifi">无线网络设置</string>
+    <string name="nav_location">定位设置</string>
+    <string name="nav_switch">切换系统</string>
+    <string name="nav_restart">按住重启 iOS</string>
+    <string name="nav_unavailable">此快捷操作不可用</string>
+    <string name="nav_control">控制中心</string>
+    <string name="nav_offline">未连接</string>
+    <string name="nav_mobile">移动网络</string>
+    <string name="nav_ethernet">以太网</string>
+    <string name="nav_network">网络</string>
+    <string name="nav_online">已联网</string>
+    <string name="nav_limited">未验证互联网</string>
+    <string name="nav_enable_assist">开启 iOS 原生悬浮球</string>
+    <string name="nav_control_hint">轻点打开控制中心，长按打开通知中心</string>
+    <string name="nav_title">客体快捷操作</string>
+    <string name="nav_detail">辅助触控、Wi-Fi、定位及客体控制</string>
+    <string name="nav_confirm_restart">重新启动当前 iOS 客体？</string>
+</resources>

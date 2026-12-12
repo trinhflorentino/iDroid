@@ -119,70 +119,38 @@ bool local(uint32_t id, Local* out) {
 
 uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
-// IOSurface reports dimensions in pixels, even when one element stores a tile.
+// IOSurface's own alignment of the rows and plane offsets it works out.
+constexpr uint64_t kRowAlign = 64;
+
+// IOSurface reports dimensions in pixels, even when one element stores a tile. A stride left out
+// is the row's bytes rounded up to `row_align`. `bytes_known`: the element's bytes are the
+// creator's or its format's, not a guess. `extent` is what full rows of the stride take, which a
+// size the creator gave may stop short of.
 bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint64_t bytes,
-                 uint64_t& stride, uint64_t& size) {
+                 uint64_t row_align, bool bytes_known, uint64_t& stride, uint64_t& size,
+                 uint64_t& extent) {
   const uint64_t columns = width / ew + (width % ew != 0);
   const uint64_t rows = height / eh + (height % eh != 0);
+  uint64_t row_bytes;
+  if (__builtin_mul_overflow(columns, bytes, &row_bytes)) return false;
   if (!stride) {
-    uint64_t row_bytes;
-    if (__builtin_mul_overflow(columns, bytes, &row_bytes) || row_bytes > UINT64_MAX - 63) return false;
-    stride = align(row_bytes, 64);
+    if (row_bytes > UINT64_MAX - (row_align - 1)) return false;
+    stride = align(row_bytes, row_align);
+  } else if (!bytes_known) {
+    // A row's elements of a guessed size say nothing of the creator's stride: hold it to full rows.
+    row_bytes = stride;
+  } else if (rows && stride < row_bytes) {
+    return false;
   }
-  uint64_t extent;
   if (__builtin_mul_overflow(rows, stride, &extent)) return false;
-  if (!size) size = extent;
-  return extent <= size;
-}
-
-// Fills in what the creator left out, the way IOSurface derives it.
-bool layout(Props& p) {
-  if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
-  if (!p.element_width) p.element_width = 1;
-  if (!p.element_height) p.element_height = 1;
-  bool biplanar = p.pixel_format == 0x34323076 || p.pixel_format == 0x34323066 ||  // 420v 420f
-                  p.pixel_format == 0x78343230 || p.pixel_format == 0x78663230;    // x420 xf20
-  if (biplanar && !p.plane_count) {
-    bool ten = (p.pixel_format >> 24) == 'x';
-    p.plane_count = 2;
-    p.planes[0] = {p.width, p.height, 0, 0, 0, static_cast<uint16_t>(ten ? 2 : 1), 1, 1};
-    p.planes[1] = {(p.width + 1) / 2, (p.height + 1) / 2, 0, 0, 0, static_cast<uint16_t>(ten ? 4 : 2), 1, 1};
+  if (!size) {
+    size = extent;
+    return true;
   }
-  if (p.plane_count > 4) return false;
-  if (p.plane_count) {
-    uint64_t at = 0;
-    for (uint32_t i = 0; i < p.plane_count; ++i) {
-      Plane& pl = p.planes[i];
-      if (!pl.element_width) pl.element_width = 1;
-      if (!pl.element_height) pl.element_height = 1;
-      if (!pl.bytes_per_element) pl.bytes_per_element = 1;
-      if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
-                       pl.bytes_per_row, pl.size)) return false;
-      if (!pl.offset && i) pl.offset = align(at, 64);
-      if (pl.offset > (1ull << 31) || pl.size > (1ull << 31) - pl.offset) return false;
-      at = std::max(at, pl.offset + pl.size);
-    }
-    if (!p.alloc_size) p.alloc_size = at;
-    if (p.alloc_size < at) return false;
-    if (!p.bytes_per_row) p.bytes_per_row = p.planes[0].bytes_per_row;
-    if (!p.bytes_per_element) p.bytes_per_element = p.planes[0].bytes_per_element;
-  } else {
-    if (!p.bytes_per_element) {
-      switch (p.pixel_format) {
-        case 0x4c303038: case 0x41303038: p.bytes_per_element = 1; break;  // L008 A008
-        case 0x4c303068: case 0x4c303136: case 0x32433038: p.bytes_per_element = 2; break;  // L00h L016 2C08
-        case 0x32433066: case 0x52476841: p.bytes_per_element = 8; break;  // 2C0f RGhA
-        case 0x52476641: p.bytes_per_element = 16; break;  // RGfA
-        default: p.bytes_per_element = 4;
-      }
-    }
-    if (!layout_rows(p.width, p.height, p.element_width, p.element_height, p.bytes_per_element,
-                     p.bytes_per_row, p.alloc_size)) return false;
-  }
-  if (!p.alloc_size) p.alloc_size = vm::kPage;
-  if (p.alloc_size > (1ull << 31)) return false;
-  p.alloc_size = vm::round_up(p.alloc_size);
-  return true;
+  // A caller may size the buffer to the last row's elements without trailing stride padding
+  // (e.g. (rows - 1) * stride + row_bytes, or row_bytes for a single row).
+  const uint64_t min_extent = rows ? (rows - 1) * stride + row_bytes : 0;
+  return min_extent <= size;
 }
 
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
@@ -336,6 +304,101 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
 
 }  // namespace
 
+namespace {
+
+// layout() with the strides and plane offsets it derives aligned to `row_align`.
+bool layout_at(Props& p, uint64_t row_align) {
+  if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
+  if (!p.element_width) p.element_width = 1;
+  if (!p.element_height) p.element_height = 1;
+  bool biplanar = p.pixel_format == 0x34323076 || p.pixel_format == 0x34323066 ||  // 420v 420f
+                  p.pixel_format == 0x78343230 || p.pixel_format == 0x78663230;    // x420 xf20
+  if (biplanar && !p.plane_count) {
+    bool ten = (p.pixel_format >> 24) == 'x';
+    p.plane_count = 2;
+    p.planes[0] = {p.width, p.height, 0, 0, 0, static_cast<uint16_t>(ten ? 2 : 1), 1, 1};
+    p.planes[1] = {(p.width + 1) / 2, (p.height + 1) / 2, 0, 0, 0, static_cast<uint16_t>(ten ? 4 : 2), 1, 1};
+  }
+  if (p.plane_count > 4) return false;
+  // The bytes full rows of every plane take: the GPU's copy of a surface (the Metal bundle's
+  // upload and write-back) moves each plane's rows at their stride, the last one's padding too.
+  uint64_t backed = 0;
+  if (p.plane_count) {
+    uint64_t at = 0;
+    for (uint32_t i = 0; i < p.plane_count; ++i) {
+      Plane& pl = p.planes[i];
+      if (!pl.element_width) pl.element_width = 1;
+      if (!pl.element_height) pl.element_height = 1;
+      const bool bytes_known = pl.bytes_per_element != 0;
+      if (!pl.bytes_per_element) pl.bytes_per_element = 1;
+      uint64_t extent;
+      if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
+                       row_align, bytes_known, pl.bytes_per_row, pl.size, extent)) return false;
+      if (!pl.offset && i) pl.offset = align(at, row_align);
+      if (pl.offset > (1ull << 31) || pl.size > (1ull << 31) - pl.offset) return false;
+      if (extent > (1ull << 31) - pl.offset) return false;
+      at = std::max(at, pl.offset + pl.size);
+      backed = std::max(backed, pl.offset + extent);
+    }
+    if (!p.alloc_size) p.alloc_size = at;
+    if (p.alloc_size < at) return false;
+    if (!p.bytes_per_row) p.bytes_per_row = p.planes[0].bytes_per_row;
+    if (!p.bytes_per_element) p.bytes_per_element = p.planes[0].bytes_per_element;
+  } else {
+    bool bytes_known = true;
+    if (!p.bytes_per_element) {
+      switch (p.pixel_format) {
+        case 0x4c303038: case 0x41303038: p.bytes_per_element = 1; break;  // L008 A008
+        case 0x4c303068: case 0x4c303136: case 0x32433038: p.bytes_per_element = 2; break;  // L00h L016 2C08
+        case 0x32433066: case 0x52476841: p.bytes_per_element = 8; break;  // 2C0f RGhA
+        case 0x52476641: p.bytes_per_element = 16; break;  // RGfA
+        case 0x42475241: case 0x52474241: p.bytes_per_element = 4; break;  // BGRA RGBA
+        default: p.bytes_per_element = 4; bytes_known = false;
+      }
+    }
+    if (!layout_rows(p.width, p.height, p.element_width, p.element_height, p.bytes_per_element,
+                     row_align, bytes_known, p.bytes_per_row, p.alloc_size, backed)) return false;
+  }
+  // A size the creator gave that stops short of the last row's padding is backed to the end of
+  // that padding, so that no copy of whole rows passes the surface's memory.
+  if (p.alloc_size && p.alloc_size < backed) p.alloc_size = backed;
+  if (!p.alloc_size) p.alloc_size = vm::kPage;
+  if (p.alloc_size > (1ull << 31)) return false;
+  p.alloc_size = vm::round_up(p.alloc_size);
+  return true;
+}
+
+// Whether two of the planes laid out share bytes.
+bool planes_overlap(const Props& p) {
+  for (uint32_t i = 0; i < p.plane_count; ++i)
+    for (uint32_t j = i + 1; j < p.plane_count; ++j) {
+      const Plane& a = p.planes[i];
+      const Plane& b = p.planes[j];
+      if (a.size && b.size && a.offset < b.offset + b.size && b.offset < a.offset + a.size) return true;
+    }
+  return false;
+}
+
+}  // namespace
+
+// Fills in what the creator left out, the way IOSurface derives it. Where the GPU's host takes
+// linear images in place only at rows wider than IOSurface's 64 bytes (gpu::surface_row_alignment),
+// the strides and plane offsets left out are aligned to that, so that the GPU can work on the
+// surface's own pages. A layout the wider rows no longer fit (a size the creator gave, or a plane
+// at an offset it gave) is laid out at 64 bytes, as it was without a host: the GPU then works on a
+// copy of the surface, and no surface that a 64-byte layout takes is refused.
+bool layout(Props& p) {
+  const uint64_t host = gpu::surface_row_alignment();
+  if (host > kRowAlign) {
+    Props wide = p;
+    if (layout_at(wide, host) && !planes_overlap(wide)) {
+      p = wide;
+      return true;
+    }
+  }
+  return layout_at(p, kRowAlign);
+}
+
 void port_gone(uint32_t id) { drop_global(id); }
 
 void init() {
@@ -376,9 +439,10 @@ void create_failed(const char* why, const Props& p, int32_t ret, bool fallback =
                  static_cast<char>(p.pixel_format >> 8), static_cast<char>(p.pixel_format), 0};
   for (char& c : fmt)
     if (c && (c < 0x20 || c > 0x7e)) c = '?';
-  logf("ikernel: %s: IOSurface create refused (%s): %llux%llu fmt %#x '%s' planes %u size %#llx: %#x%s",
+  logf("ikernel: %s: IOSurface create refused (%s): %llux%llu fmt %#x '%s' planes %u bpr %llu bpe %u size %#llx: %#x%s",
        base ? base + 1 : g_exe_path, why, (unsigned long long)p.width, (unsigned long long)p.height,
-       p.pixel_format, fmt, p.plane_count, (unsigned long long)p.alloc_size, static_cast<uint32_t>(ret),
+       p.pixel_format, fmt, p.plane_count, (unsigned long long)p.bytes_per_row, p.bytes_per_element,
+       (unsigned long long)p.alloc_size, static_cast<uint32_t>(ret),
        n == limit ? " (no more of these from this process)" : "");
 }
 
@@ -442,7 +506,11 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       return lookup(static_cast<uint32_t>(in[0]), struct_out);
     case 13: {  // limits: offset/row alignment masks, max bytes per row, width, height; version 1 at 0x22
       struct_out.assign(40, 0);
-      uint32_t align_masks[2] = {63, 63};  // 64-byte alignment for plane offsets and row strides (matches layout())
+      // The alignment masks of plane offsets and row strides, as layout() works them out: 64 bytes,
+      // or the GPU host's linear images' alignment where it is more (gpu::surface_row_alignment),
+      // as reims-vgpu's guest kext updates IOSurfaceRoot's limits with it.
+      const uint32_t mask = gpu::surface_row_alignment() - 1;
+      uint32_t align_masks[2] = {mask, mask};
       memcpy(struct_out.data(), align_masks, sizeof align_masks);
       uint64_t v[3] = {16384ull * 16, 16384, 16384};
       memcpy(struct_out.data() + 8, v, sizeof v);

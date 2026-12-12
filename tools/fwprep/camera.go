@@ -138,6 +138,31 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 		return nil, fmt.Errorf("no matching D27 profile for the available lenses")
 	}
 	profile["AVCaptureDevices"] = active
+	// Trim the firmware's large initial camera memory pools and turn off Apple-ISP/Neural
+	// effects (Portrait blur/lighting, SemanticRendering, SoftISP, SmartCamera) that the
+	// Camera2 NV12 passthrough never uses, so cameracaptured fits alongside iOS on 8 GB
+	// phones without pinning hundreds of megabytes or prewarming unused compute shaders.
+	if common, ok := profile["AVCaptureDeviceCommonSettings"].(map[string]any); ok {
+		if _, ok := common["initialMemoryPoolSizeDistributionsMB"].(map[string]any); ok {
+			common["initialMemoryPoolSizeDistributionsMB"] = map[string]any{
+				"Default": 8, "RealTime": 24, "WriteCombine": 4,
+			}
+		}
+		for _, k := range []string{
+			"BackgroundBlurSupported", "BackgroundReplacementSupported",
+			"ReactionEffectsSupported", "StudioLightingSupported",
+			"smartCameraSupported", "softISPSupported",
+			"livePhotoVitalityScoringSupported", "objectDetectionSupported",
+			"faceTrackingSupported",
+		} {
+			if _, ok := common[k]; ok {
+				common[k] = false
+			}
+		}
+		if _, ok := common["SemanticRenderingVersion"]; ok {
+			common["SemanticRenderingVersion"] = 0
+		}
+	}
 	return plist.Marshal(profile, plist.BinaryFormat)
 }
 

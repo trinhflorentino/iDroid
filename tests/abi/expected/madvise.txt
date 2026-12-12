@@ -1,0 +1,37 @@
+never touched: r=0 errno=0 pages 0000
+two pages of four: r=0 errno=0 pages 5005
+no length: r=0 errno=0 pages 5555
+a hundred bytes: r=0 errno=0 pages 0555
+a page from a hundred bytes in: r=0 errno=0 pages 0055
+a page from 4096 bytes in: r=0 errno=0 pages 0055
+a byte written after: 1
+no access, never touched: r=-1 errno=1
+no access: r=-1 errno=1 pages 5555
+read only: r=-1 errno=1 pages 5555
+write only: r=0 errno=0 pages 0000
+the third of four read only: r=-1 errno=1 pages 0055
+the third of four no access: r=-1 errno=1 pages 00-5
+the third of four unmapped: r=-1 errno=22 pages 00-5
+the first of two read only: r=-1 errno=1 pages 55
+unmapped: r=-1 errno=22
+shared: r=0 errno=0 pages 0005
+mapped twice: r=0 errno=0 pages 0005
+mapped twice, the other mapping: kr=0 pages 0005
+a shared memory object: r=0 errno=0 pages 05
+600 pages, the last but one read only: r=-1 errno=1 zeroed 598
+a short file, private: r=-1 errno=45 mapping 4095 file 4095
+past the file's end, private: r=-1 errno=45
+a short file, private, read only: r=-1 errno=1 file 4095
+a short file, shared: r=-1 errno=1 mapping 4095 file 4095
+past the file's end, shared: r=-1 errno=1
+a short file, shared, read only: r=-1 errno=1 file 4095
+the second of three a shared file: r=-1 errno=1 pages 055
+the second of three a private file: r=-1 errno=45 pages 055
+the file after both: 1
+a copy of one page: r=0 errno=0 pages 0
+copies: kr=0
+a copy of 64 pages: r=-1 errno=45 pages left 64
+what it was copied from: r=-1 errno=45 pages left 64
+the copy, written all over: r=0 errno=0 zeroed 64
+what it was copied from, after: pages left 64
+end: reached

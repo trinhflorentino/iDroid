@@ -254,6 +254,17 @@ func TestFuseStateIsThePhonesAlone(t *testing.T) {
 	if v, ok := get(watch, "display-scale"); !ok || !bytes.Equal([]byte(v.(vData)), u32(2)) {
 		t.Errorf("watch: display-scale = %v, want 2", v)
 	}
+	// An iPad has the phone's fuse state (SpringBoard, and an activation to be past) at @2x.
+	pad := chosen("iPad14,1")
+	if v, ok := get(pad, "effective-production-status-ap"); !ok || !bytes.Equal([]byte(v.(vData)), u32(0)) {
+		t.Errorf("iPad: effective-production-status-ap = %v, want the demoted state", v)
+	}
+	if v, ok := get(pad, "display-scale"); !ok || !bytes.Equal([]byte(v.(vData)), u32(2)) {
+		t.Errorf("iPad: display-scale = %v, want 2", v)
+	}
+	if v, ok := get(chosen("iPhone14,7"), "display-scale"); !ok || !bytes.Equal([]byte(v.(vData)), u32(3)) {
+		t.Errorf("phone, after an iPad's registry: display-scale = %v, want 3", v)
+	}
 }
 
 // The motion sensors' services are the phone's: nothing feeds a watch's.
@@ -280,5 +291,58 @@ func TestMotionServicesAreThePhonesAlone(t *testing.T) {
 	}
 	if n := count(buildRegistry(tree("Watch7,1"), false)); n != 0 {
 		t.Errorf("watch: %d motion services, want none", n)
+	}
+	if n := count(buildRegistry(tree("iPad14,1"), false)); n != want {
+		t.Errorf("iPad: %d motion services, want %d", n, want)
+	}
+}
+
+// A panel lit from behind has its backlight's driver, with the product's range from the
+// tree; one whose pixels light themselves (the phone's) has none.
+func TestBacklightDriverIsTheLitPanelsAlone(t *testing.T) {
+	tree := func(model string, lit bool) *dtNode {
+		light := &dtNode{props: []dtProp{{name: "name", value: []byte("backlight\x00")},
+			{name: "LmaxProduct", value: u32(500 << 16)}, {name: "LmidProduct", value: u32(140 << 16)},
+			{name: "LminProduct", value: u32(2 << 16)}}}
+		if lit {
+			light.props = append(light.props, dtProp{name: "milliAmps2DACTablePart1", value: make([]byte, 512)})
+		}
+		return &dtNode{props: []dtProp{{name: "model", value: []byte(model + "\x00")}}, children: []*dtNode{light}}
+	}
+	var find func(n *regNode) *regNode
+	find = func(n *regNode) *regNode {
+		for _, c := range n.children {
+			if c.class == "AppleARMBacklight" {
+				if n.name != "backlight" {
+					t.Errorf("the driver is under %q, want the tree's backlight node", n.name)
+				}
+				return c
+			}
+			if f := find(c); f != nil {
+				return f
+			}
+		}
+		return nil
+	}
+	if d := find(buildRegistry(tree("iPhone14,7", false), false)); d != nil {
+		t.Error("phone: a backlight driver")
+	}
+	d := find(buildRegistry(tree("iPad14,1", true), false))
+	if d == nil {
+		t.Fatal("iPad: no backlight driver")
+	}
+	if v, _ := d.props.get("backlight-control"); v != vBool(true) {
+		t.Errorf("backlight-control = %v", v)
+	}
+	params, _ := d.props.get("IODisplayParameters")
+	nits, _ := params.(vDict).get("BrightnessMilliNits")
+	for k, want := range map[string]uint64{"min": 2000, "max": 500000, "value": 140000} {
+		if v, _ := nits.(vDict).get(k); v != vNum(want) {
+			t.Errorf("BrightnessMilliNits %s = %v, want %d", k, v, want)
+		}
+	}
+	cal, _ := d.props.get("backlight-calibration-parameters")
+	if v, _ := cal.(vDict).get("lMaxPanel"); v != vNum(500<<16) {
+		t.Errorf("lMaxPanel = %v, want 500 nits in 16.16", v)
 	}
 }

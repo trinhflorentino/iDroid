@@ -21,9 +21,18 @@ struct Identity {
   uint32_t panel_width = 1170, panel_height = 2532, panel_ppi = 460;
 };
 
+// Optional phone display for this boot. The dimensions are backing pixels.
+bool configure_display(const char* spec);
+unsigned display_scale();
+
 // Read once a process, from the root set at start.
 const Identity& get();
-// Whether the root is a phone's (the firmware iDroid was made for).
+// Whether the root is a phone's (the firmware iDroid was made for), a watch's, or a Mac's.
 bool phone();
+bool watch();
+bool mac();
+// Whether the root's system is iOS, a phone's or an iPad's (iPadOS): what the two have in
+// common and a watch's has not (launchd's personas).
+bool ios();
 
 }  // namespace idroid::identity

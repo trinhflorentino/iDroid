@@ -97,6 +97,30 @@ int g_nkept = 0;
 Record g_record;
 std::vector<uint8_t> g_info;  // the device info, then the video caps
 
+// IOSurface's own alignment of the bytes per row it works out, and the most a host may ask
+// for: a page (reims-vgpu's guest/kext/src/RgfxSurfaceRows.hpp).
+constexpr uint32_t kSurfaceRowsLeast = 64;
+constexpr uint32_t kSurfaceRowsMost = 4096;
+// RgfxDeviceInfo (reims_graphics_wire.h, device info version 3): its `version` word at 0, and its
+// `linear_row_alignment` word at 0x454, which the host writes where it offers the surfaces'
+// pages to every guest, else 0.
+constexpr uint32_t kDeviceInfoVersion = 3;
+constexpr size_t kDeviceInfoRowAlignmentAt = 0x454;
+// From the device info, at adopt (before the first fork).
+uint32_t g_surface_rows = kSurfaceRowsLeast;
+
+// The alignment the device info asks IOSurface for, as the guest kext reads it.
+uint32_t row_alignment_of(const std::vector<uint8_t>& info, uint32_t info_size) {
+  uint32_t version = 0, host = 0;
+  if (info_size < kDeviceInfoRowAlignmentAt + sizeof host || info.size() < info_size) return kSurfaceRowsLeast;
+  memcpy(&version, info.data(), sizeof version);
+  memcpy(&host, info.data() + kDeviceInfoRowAlignmentAt, sizeof host);
+  const bool power = host != 0 && (host & (host - 1)) == 0;
+  if (version != kDeviceInfoVersion || !power || host <= kSurfaceRowsLeast || host > kSurfaceRowsMost)
+    return kSurfaceRowsLeast;
+  return host;
+}
+
 // ---- contexts ------------------------------------------------------------------------------------
 
 // Who holds each context, by host pid (0: free), in the arena: a number and a range of
@@ -148,6 +172,10 @@ bool adopt(const char* from, const std::vector<uint8_t>& bytes) {
   g_record = r;
   g_info.assign(bytes.begin() + sizeof r, bytes.end());
   g_present = true;
+  g_surface_rows = row_alignment_of(g_info, r.device_info_size);
+  if (g_surface_rows > kSurfaceRowsLeast)
+    logf("ikernel: IOSurface aligns the bytes per row and plane offsets it works out to %u, as the "
+         "GPU's host takes linear images in place", g_surface_rows);
   return true;
 }
 
@@ -471,6 +499,8 @@ bool use_host(const char* socket_path) {
 
 bool present() { return g_present; }
 
+uint32_t surface_row_alignment() { return g_surface_rows; }
+
 void keep_from(const char* program) {
   if (g_nkept < kMaxKept) snprintf(g_kept[g_nkept++], sizeof g_kept[0], "%s", program);
 }
@@ -493,7 +523,7 @@ int32_t open(uint32_t type) {
     g_opens++;
     return 0;
   }
-  if ((type & 0xffff) == kIOGPUDeviceClient) return 0;
+  if ((type & 0xffff) == kIOGPUDeviceClient || (type & 0xffff) == 5) return 0;
   return kIOReturnUnsupported;
 }
 
@@ -743,9 +773,9 @@ bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms) {
 
 void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventSignal, {name, value}); }
 
-bool present_surface(uint32_t surface, bool* copied) {
+bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
   uint64_t out = 0;
-  const bool shown = display_call(gpulink::kPresent, {surface}, &out) == 0;
+  const bool shown = display_call(gpulink::kPresent, {surface, since_ns, period_ns}, &out) == 0;
   if (copied) *copied = shown && out == 1;
   return shown;
 }

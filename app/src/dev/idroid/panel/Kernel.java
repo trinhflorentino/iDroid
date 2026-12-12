@@ -26,6 +26,7 @@ final class Kernel {
      * PanelLink.PORT, unless another program had that pair when the system was booted (#114).
      */
     static volatile int panelPort = PanelLink.PORT;
+    static volatile BootStats stats;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
@@ -48,12 +49,16 @@ final class Kernel {
     static synchronized State boot(Context c) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
+        ExitReport.finish();
+        NetworkLink.start(c, home(c));
         panelPort = savedPort(c);  // of a system an earlier app process booted
         if (panelAnswers()) return State.RUNNING;
         synchronized (bootLock) {
             killAll();  // what is left of a boot that no longer serves the panel
             ++generation;  // a watcher of the last boot's end belongs to that one, not this
         }
+        BootStats boot = new BootStats(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
+        stats = boot;
         File home = home(c);
         java.util.List<String> extra = lines(new File(home, "ikernel.args"));
         Integer override = overridePort(extra);
@@ -66,12 +71,34 @@ final class Kernel {
         cmd.add(new File(home, "root").getPath());
         cmd.add("--battery-socket");
         cmd.add(BatteryLink.socketPath(c).getPath());
+        cmd.add("--torch-socket");
+        cmd.add(TorchLink.socketPath(c).getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
         // Hardware rendering, where the GPU's host starts.
-        boolean phone = Device.current(c) == Device.PHONE;
-        java.util.List<String> gpu = Gpu.start(c, home);
+        Device device = Device.current(c);
+        PhoneDisplay display = null;
+        if (device == Device.PHONE) {
+            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+            try {
+                display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
+                        prefs.getInt(PhoneDisplay.SCALE, 3)).effective(extra);
+            } catch (IllegalArgumentException e) {
+                return launchFailed(c, boot, "Invalid phone display option", e);
+            }
+            if (display != null && !extra.contains("--phone-display")) {
+                cmd.add("--phone-display");
+                cmd.add(display.spec());
+            }
+        } else if (device == Device.MAC) {
+            int[] geom = Device.macPanelGeometry(c);
+            cmd.add("--panel");
+            cmd.add(geom[0] + "x" + geom[1] + "@" + geom[2]);
+            cmd.add("--touch-rotate");
+            cmd.add("0");
+        }
+        java.util.List<String> gpu = Gpu.start(c, home, display);
         cmd.addAll(gpu);
-        if (phone && gpu.isEmpty()) {
+        if (device.ios() && gpu.isEmpty()) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
             // slist->end ()", push_surface, ogl-context.cpp, under
             // CA::OGL::AsynchronousNode::retain_surface), and SpringBoard starts again. It
@@ -88,6 +115,7 @@ final class Kernel {
             cmd.add(String.valueOf(port));
         }
         cmd.addAll(extra);
+        boolean requestsGpu = BootStats.requestsGpu(cmd);
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
         try {
@@ -96,14 +124,26 @@ final class Kernel {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"))
                     .start();
+            synchronized (boot) {
+                boot.launched = android.os.SystemClock.elapsedRealtime();
+                boot.child = process;
+                boot.gpu = requestsGpu;
+            }
+            ExitReport.watch(c, process);
             panelPort = port;
             savePort(c, port);
             Log.i(TAG, "booted: " + ikernel);
             return State.RUNNING;
         } catch (IOException e) {
-            Log.e(TAG, "cannot start ikernel", e);
-            return State.FAILED;
+            return launchFailed(c, boot, "cannot start ikernel", e);
         }
+    }
+
+    private static State launchFailed(Context c, BootStats boot, String reason, Exception e) {
+        synchronized (boot) { boot.failed = true; }
+        ExitReport.save(c, 0, 0, 0);
+        Log.e(TAG, reason, e);
+        return State.FAILED;
     }
 
     /**
@@ -202,7 +242,9 @@ final class Kernel {
      */
     static synchronized void switchTo(Context c, Device d) {
         if (process == null) panelPort = savedPort(c);
+        ExitReport.finish();
         killAll();
+        stats = null;
         process = null;
         // The processes are ending, not ended: until the old system's panel link is gone a
         // boot would take it for a running system of the new device and start nothing.
@@ -212,9 +254,19 @@ final class Kernel {
         Device.select(c, d);
     }
 
+    /** Finish a requested restart even if its activity goes away while the guest stops. */
+    static synchronized void restartPhone(Context c) {
+        if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
+        switchTo(c, Device.PHONE);
+        boot(c);
+    }
+
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
+        ExitReport.finish();
+        TorchLink.turnOff();
         killAll();
+        stats = null;
         process = null;
     }
 

@@ -4,6 +4,7 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.hardware.display.DisplayManager;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.Display;
 
@@ -32,9 +33,10 @@ final class Gpu {
     private static final String TAG = "iDroid";
     /** The host's socket, in the abstract namespace: this app's processes alone may connect. */
     private static final String SOCKET = "@dev.idroid.panel.gpu";
-    /** The Metal bundle: the phone's, and the same marked as watchOS's for the watch. */
+    /** The Metal bundle: the phone's, the watch's, and macOS's (Contents/MacOS layout). */
     private static final String BUNDLE = "assets/gpu/reims-graphics.bundle/";
     private static final String WATCH_BUNDLE = "assets/gpu-watch/reims-graphics.bundle/";
+    private static final String MAC_BUNDLE = "assets/gpu-mac/reims-graphics.bundle/";
     /** The GPU's host, as the package carries it. */
     static final String HOST = "libgpuhost.so";
     static final String[] PROGRAMS = {HOST, "libreims_vgpu_compile.so", "libidroidrelay.so"};
@@ -52,6 +54,32 @@ final class Gpu {
     /** Beside the root: the driver the last host that took a device had, "turnip" or "system". */
     private static final String DRIVER = "gpu-driver";
 
+    enum TurnipMode {
+        SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
+        UBWC_HINT(R.string.settings_turnip_ubwc_hint, "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
+        UBWC(R.string.settings_turnip_ubwc, "TU_DEBUG="),
+        SYSMEM(R.string.settings_turnip_sysmem, "TU_DEBUG=sysmem,noubwc");
+
+        private static final String PREF = "turnip_mode";
+        final int label;
+        private final String[] env;
+
+        TurnipMode(int label, String... env) {
+            this.label = label;
+            this.env = env;
+        }
+
+        static TurnipMode current(Context c) {
+            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, SAFE.name());
+            try { return valueOf(saved); }
+            catch (IllegalArgumentException e) { return SAFE; }
+        }
+
+        void save(Context c) {
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+        }
+    }
+
     /**
      * Starts the host and returns ikernel's options for a boot that draws with it; none
      * where there is no host to start (a package built without it, a file `no-gpu` beside
@@ -63,16 +91,20 @@ final class Gpu {
      * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
      * two-plane blends it composites with).
      */
-    static List<String> start(Context c, File home) {
+    static List<String> start(Context c, File home, PhoneDisplay display) {
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
         if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
         try {
-            if (!installBundle(c, Device.current(c) == Device.WATCH ? WATCH_BUNDLE : BUNDLE,
-                    new File(home, "root/System/Library/Extensions/reims-graphics.bundle"))) {
-                return Collections.emptyList();  // a package without this device's bundle
+            Device device = Device.current(c);
+            File bundleDst = new File(home, "root/System/Library/Extensions/reims-graphics.bundle");
+            String bundleAsset = device == Device.WATCH ? WATCH_BUNDLE : device == Device.MAC ? MAC_BUNDLE : BUNDLE;
+            if (!installBundle(c, bundleAsset, bundleDst)) {
+                boolean hasMacBundle = device == Device.MAC
+                        && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
+                if (!hasMacBundle) return Collections.emptyList();
             }
             log.delete();
             boolean watch = Device.current(c) == Device.WATCH;
@@ -93,7 +125,12 @@ final class Gpu {
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the
                 // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
-                if (Device.current(c) != Device.WATCH) {
+                if (device == Device.MAC) {
+                    int[] geom = Device.macPanelGeometry(c);
+                    Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
+                } else if (display != null) {
+                    Collections.addAll(cmd, "--mode", display.mode());
+                } else if (device != Device.WATCH) {
                     int[] panel = panel(home);
                     if (panel != null)
                         Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
@@ -172,8 +209,7 @@ final class Gpu {
      * own first).
      */
     private static List<Boolean> drivers(Context c, File home) {
-        File libs = new File(c.getApplicationInfo().nativeLibraryDir);
-        boolean carried = new File(libs, TURNIP).exists() && new File(libs, SHIM).exists();
+        boolean carried = carriesTurnip(c);
         boolean last = carried && home != null
                 && Kernel.lines(new File(home, DRIVER)).equals(java.util.Arrays.asList("turnip", stamp(c)));
         List<Boolean> order = new ArrayList<>();
@@ -182,20 +218,23 @@ final class Gpu {
         return order;
     }
 
+    static boolean carriesTurnip(Context c) {
+        File libs = new File(c.getApplicationInfo().nativeLibraryDir);
+        return new File(libs, TURNIP).exists() && new File(libs, SHIM).exists();
+    }
+
     /**
-     * The host's options for a driver: none for the device's own; for Turnip, --driver, and
-     * Turnip's buffers uncompressed (TU_DEBUG=noubwc). What Turnip writes UBWC-compressed the
-     * system's driver reads right only where both set TP_UBWC_FLAG_HINT alike, which the app
-     * cannot read: where they differ (Mesa leaves it off for the Adreno 740, the system drivers of
-     * recent firmware set it) SurfaceFlinger shows diamond-shaped black dots, worst while it
-     * composites another app's window over this one on the GPU. Uncompressed, nothing depends on
-     * the hint. gpu-host.args, after these, can turn compression back on where the firmware's
-     * hint is known (docs/gpu/adreno-740-turnip.md).
+     * The host's options for a driver: none for the device's own; for Turnip, --driver and the
+     * selected mode. By default its buffers are uncompressed (TU_DEBUG=noubwc). With UBWC,
+     * both drivers must set TP_UBWC_FLAG_HINT alike. Where they differ, SurfaceFlinger can show
+     * diamond-shaped black dots (docs/gpu/adreno-740-turnip.md). gpu-host.args comes after these
+     * options and can override them for debugging.
      */
     private static List<String> driver(Context c, boolean turnip) {
         List<String> o = new ArrayList<>();
         if (!turnip) return o;
-        Collections.addAll(o, "--env", "TU_DEBUG=noubwc", "--driver", c.getApplicationInfo().nativeLibraryDir);
+        for (String env : TurnipMode.current(c).env) Collections.addAll(o, "--env", env);
+        Collections.addAll(o, "--driver", c.getApplicationInfo().nativeLibraryDir);
         return o;
     }
 
@@ -315,20 +354,59 @@ final class Gpu {
     private static List<String> options(Context c, File home) {
         List<String> o = new ArrayList<>();
         Collections.addAll(o, "--gpu", SOCKET);
+        // cameracaptured is off the GPU only with no ISP provider: with one, its Metal
+        // device is what preview draws through, and excluding it crash-loops the daemon
+        // ('Output can't be nil'). The retry cost of its refused pipelines (hundreds of
+        // creations a second, each a full translation in the host) is handled host-side,
+        // where gpu-host caches refused pipeline creates instead of re-translating them.
         File cameraProvider = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         if (!cameraProvider.isFile())
             Collections.addAll(o, "--gpu-not", "cameracaptured");
-        Collections.addAll(o, "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
-                "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
-                "--guest-env", "RB_DISABLE_GPU=1",
+        if (Device.current(c) != Device.MAC) {
+            Collections.addAll(o, "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
+                    "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");
+        }
+        Collections.addAll(o, "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
-        // iOS draws as often as this screen refreshes at its fastest.
-        float fastest = 0;
-        Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
-        if (d != null) for (Display.Mode m : d.getSupportedModes()) fastest = Math.max(fastest, m.getRefreshRate());
-        if (Math.round(fastest) > 60) Collections.addAll(o, "--refresh", String.valueOf(Math.round(fastest)));
+        // iOS draws as often as this screen refreshes, up to the rate the system allows.
+        // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped
+        // at 120 Hz): asking for it makes SurfaceFlinger repeat and drop frames unevenly.
+        // Sampled at boot, this fixes the guest's beat for the session: kernel/main.cpp
+        // takes it from --refresh into the guest's environment once, and nothing can
+        // change it short of a reboot. The boot rate ignores battery saver: capping it
+        // at 60 Hz under saver would latch the guest there for the whole session.
+        // PanelView caps only its own window and layer requests at 60 Hz while saver
+        // is on, and lets them back to the guest's rate when saver goes off. While
+        // saver is on the guest may pace above the 60 Hz panel until saver turns off.
+        float allowed = allowedRate(c, false);
+        if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
+    }
+
+    /**
+     * The rate the default display may refresh at: the highest mode at its current
+     * resolution at or under the peak the system allows (`saver`: capped at 60 Hz,
+     * which battery saver holds the panel to while it is on). 0 with no display.
+     * `peak_refresh_rate` is a per-user System setting, read for this app's user,
+     * and unset there is no known cap.
+     */
+    static float allowedRate(Context c, boolean saver) {
+        float allowed = 0;
+        Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
+        if (d == null) return 0;
+        float peak = Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
+        if (saver) peak = Math.min(peak == 0 ? 60 : peak, 60);
+        float active = d.getMode().getRefreshRate();
+        // No known cap (no setting): keep the fastest mode at this resolution, as
+        // before. With a cap but no mode fitting under it, clamp to the cap.
+        for (Display.Mode m : d.getSupportedModes())
+            if (m.getPhysicalWidth() == d.getMode().getPhysicalWidth()
+                    && m.getPhysicalHeight() == d.getMode().getPhysicalHeight()
+                    && (peak == 0 || m.getRefreshRate() <= peak + 1))
+                allowed = Math.max(allowed, m.getRefreshRate());
+        if (allowed == 0) allowed = peak == 0 ? active : Math.min(active, peak);
+        return allowed;
     }
 
     /** The bundle's files (those under `from` in the package) into `to`, where they differ; false where the package has none. */

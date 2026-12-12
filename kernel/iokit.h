@@ -11,6 +11,13 @@ namespace idroid::iokit {
 // Allocates the shared input queue before guest processes fork.
 void init_input();
 
+// Built-in panel geometry reported by IOMobileFramebufferShim and touch rim detection
+// (defaults to iPhone14,7: 1170 x 2532 at 460 ppi; overridable with --panel WxH[@PPI]).
+extern uint32_t g_panel_width;
+extern uint32_t g_panel_height;
+extern uint32_t g_panel_ppi;
+extern int g_touch_rotate;  // degrees (0, 90, 180, 270) applied to touch-as-trackpad deltas
+
 // Answers an IOKit MIG request (ids 2800..2899) sent to the main port or to an IOKit
 // object. Returns false if the routine is not one handled here.
 bool serve(mig::Kobj kind, const mig::Request& rq, mig::ReplySpec& out);
@@ -28,5 +35,8 @@ void init();
 
 // In a fork's child: the display's swaps are shown by a thread of the parent's.
 void reset_after_fork();
+
+// Allocate the built-in display state once, before the first guest fork.
+void init_panel_power();
 
 }  // namespace idroid::iokit

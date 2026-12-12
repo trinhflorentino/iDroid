@@ -1,0 +1,5 @@
+spawn: err=0
+child leads group: 1
+setexec: exit 42
+setexec as session leader: signal 9
+end: reached

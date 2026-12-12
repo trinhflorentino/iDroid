@@ -13,8 +13,12 @@
     <string name="retry">Check again</string>
 
     <string name="welcome_title">Welcome to iDroid</string>
-    <string name="welcome_body">iDroid runs the system of an iPhone, iOS, inside this app.\n\nBefore the first start the app checks this device, then downloads the iOS firmware from Apple\'s servers (about %1$s) and prepares it. The firmware is Apple\'s software: by downloading it you agree to use it under Apple\'s license.\n\nThis takes a while once. You can leave the app during the download.</string>
+    <string name="welcome_body">iDroid runs iOS, the operating system for iPhone, inside this app.</string>
+    <string name="welcome_note">The firmware is downloaded from Apple\'s servers and prepared once; you can leave the app meanwhile. It is Apple\'s software: by downloading it you agree to use it under Apple\'s license.</string>
     <string name="welcome_start">Start</string>
+    <string name="welcome_choose">Choose what to run. The others can be added later, in Settings.</string>
+    <string name="welcome_download">%1$s to download</string>
+    <string name="welcome_installed">installed</string>
 
     <string name="device_title">This device</string>
     <string name="device_body">iOS runs directly on this device\'s processor. It needs:</string>
@@ -84,6 +88,9 @@
     <string name="firmware_waiting">The connection was lost. Trying again in %1$d s…</string>
     <string name="firmware_verifying">Checking the download…</string>
     <string name="firmware_paused">Paused</string>
+    <string name="firmware_cancel">Cancel the download</string>
+    <string name="firmware_cancel_detail">The %1$s downloaded so far will be deleted, and the download will start over from the beginning.</string>
+    <string name="firmware_cancel_confirm">Delete</string>
     <string name="firmware_error">The download failed: %1$s</string>
     <string name="firmware_no_space">Not enough free storage</string>
     <string name="firmware_downloaded">The firmware is downloaded and checked.</string>
@@ -103,6 +110,7 @@
 
     <string name="first_boot_title">The first start</string>
     <string name="first_boot_body">The first start of iOS builds its app registry and Home Screen. That takes <b>about a minute</b>. Later starts are faster.\n\n• Keep iDroid open and the screen on. Do not swipe it away from the recent apps: that stops iOS.\n• Better plugged in: it works the processor hard.\n• Android\'s back gesture from the left edge is iOS\'s back. The volume keys are the iPhone\'s.</string>
+    <string name="first_boot_body_mac">The first start of macOS boots to LoginWindow and builds the desktop session. That takes <b>about a minute</b>. Later starts are faster.\n\n• Sign in at LoginWindow with account <b>darwin</b> and initial password <b>darwin</b>.\n• Tap the floating <b>⌨</b> button in the bottom-right corner to open the Android keyboard and Mac modifier bar.\n• The screen acts as a relative trackpad: move one finger to steer the pointer, tap to click, and use two fingers to right-click or scroll.\n• Keep iDroid open and the screen on. Better plugged in: it works the processor hard.</string>
     <string name="first_boot_start">Start iOS</string>
     <string name="first_boot_no_firmware">The firmware is not installed yet.</string>
 
@@ -113,14 +121,21 @@
     <string name="notification_channel">Firmware download</string>
     <string name="notification_title">Downloading the iOS firmware</string>
     <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
+    <string name="ipa_pick">Install IPA</string>
+    <string name="ipa_pick_detail">Choose a local .ipa file to install in %1$s</string>
+    <string name="ipa_no_picker">No file picker available.</string>
+    <string name="ipa_invalid_selection">Cannot read the selection. Choose a local IPA file.</string>
     <string name="ipa_target">Install in iOS</string>
     <string name="ipa_not_ipa">Not an IPA file: %1$s</string>
     <string name="ipa_not_zip">%1$s is not an IPA file (not a ZIP archive).</string>
     <string name="ipa_no_payload">%1$s has no app in it (no Payload folder).</string>
     <string name="ipa_no_ios">Set up iOS in iDroid first.</string>
     <string name="ipa_no_space">Not enough storage: %1$s needed, %2$s free.</string>
-    <string name="ipa_phone_only">Apps are installed on the iPhone: switch to it in Settings first.</string>
+    <string name="ipa_phone_only">Apps are installed on the iPhone or the iPad: switch to one in Settings first.</string>
     <string name="ipa_read_failed">Could not read %1$s.</string>
+
+    <string name="pad_zoom_guest">Use two fingers in iPadOS</string>
+    <string name="pad_zoom_panel">Use two fingers to zoom the iPad screen</string>
 
     <string name="local_open">Open local IPSW</string>
     <string name="local_install">Preparing from local IPSW</string>
@@ -136,10 +151,19 @@
     <string name="settings_device_current">running now</string>
     <string name="settings_device_switch">Switch to %1$s?</string>
     <string name="settings_device_switch_detail">%1$s is powered off; what is on it stays. A device without firmware yet downloads its own first.</string>
+    <string name="settings_pip">Picture-in-picture</string>
+    <string name="settings_pip_on">Show the %1$s in a small window when you go Home on Android</string>
+    <string name="settings_pip_off">Send the %1$s to the background when you go Home on Android</string>
     <string name="settings_watch_charger">Watch on its charger</string>
-    <string name="settings_watch_charger_on">On: it charges with this phone, and shows Nightstand mode when left alone</string>
-    <string name="settings_watch_charger_off">Off: on the wrist, running on its battery</string>
+    <string name="settings_watch_charger_on">Charges with this phone, and shows Nightstand mode when left alone</string>
+    <string name="settings_watch_charger_off">On the wrist, running on its battery</string>
     <string name="settings_device_busy">A firmware is being downloaded or installed. Pause it or let it finish first.</string>
+    <string name="settings_turnip_mode">Turnip GPU Mode</string>
+    <string name="settings_turnip_detail">%1$s</string>
+    <string name="settings_turnip_safe">Safe (No UBWC)</string>
+    <string name="settings_turnip_ubwc_hint">UBWC On + Flag Hint</string>
+    <string name="settings_turnip_ubwc">UBWC On</string>
+    <string name="settings_turnip_sysmem">Sysmem Fallback</string>
     <string name="settings_feedback">Report a problem</string>
     <string name="settings_feedback_detail">On GitHub: a bug report, a question or an idea</string>
     <string name="settings_logs">Share logs</string>
@@ -173,4 +197,19 @@
     <string name="update_available">Version %1$s is available</string>
     <string name="update_failed">Could not check: %1$s</string>
 
+    <string name="diag_title">Boot and display diagnostics</string>
+    <string name="diag_none">No local boot recorded in this app session.</string>
+    <string name="diag_ended">Ended</string>
+    <string name="diag_host">Available RAM  %1$d / %2$d MiB\nAndroid thermal status  %3$s</string>
+    <string name="diag_boot">Boot elapsed  %1$s\nProcess started  %2$s\nPanel connected  %3$s\nFirst frame observed  %4$s\nHome ready signal  %5$s\nRendering requested  %9$s\n\nTime since last frame  %6$s\nLast sample  %7$s fps (%8$s ago)\n\nSampled while the panel is visible. Static content can have zero updates.</string>
+    <string-array name="diag_heat"><item>None</item><item>Light</item><item>Moderate</item><item>Severe</item><item>Critical</item><item>Emergency</item><item>Shutdown</item></string-array>
+
+    <string name="exit_title">Last guest failure</string>
+    <string name="exit_detail">Preview a local summary without logs or screenshots</string>
+    <string name="exit_empty">No failure recorded.</string>
+    <string name="exit_share">Share summary</string>
+    <string name="exit_clear">Delete</string>
+    <string name="exit_launch">Kernel launch failed</string>
+    <string name="exit_status">Guest exited after %1$d s (status %2$d)\nLast log category (may be unrelated) — %3$s</string>
+    <string-array name="exit_categories"><item>unknown</item><item>guest breakpoint</item><item>panic</item><item>abort</item><item>exit</item></string-array>
 </resources>

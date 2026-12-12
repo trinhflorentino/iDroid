@@ -21,6 +21,15 @@
 # tests/abi/expected (scripts/test-abi.sh xnu). `guest` then holds ikernel's records against
 # the same ones (scripts/test-abi.sh), so every run compares ikernel with a real XNU.
 #
+# The Macs are few and every run waited for one, so what `guest-build` makes is kept (a
+# cache) under a key of all it is made from: the tests' sources and XNU's kept records, the
+# installer's headers that one of them includes, the scripts that build and compare them,
+# and this file, which names the Xcode. `guest-kept`
+# looks for it on a Linux runner, and where it is there (most changes touch none of that)
+# `guest-build` is skipped and `guest` takes the kept programs: the same sources against the
+# same records were already built and run on XNU once. A new image of the Mac runner (its
+# macOS, its Xcode's build) is only met when one of those files next changes.
+#
 # It then compares this ikernel with the one of the base (a pull request's target branch; the
 # commit before, on main) by the guest's timings of its basic operations, the two run in turn
 # on the same runner (scripts/bench-compare.py, which says when an operation counts as
@@ -73,6 +82,15 @@ jobs:
         run: scripts/build.sh
       - name: Host tests
         run: scripts/test-host.sh build
+      - name: Java unit tests
+        run: |
+          mkdir -p build/host/java-classes
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/TorchLinkState.java tests/host/TorchLinkTest.java
+          java -cp build/host/java-classes dev.idroid.panel.TorchLinkTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/InstallJobs.java tests/host/InstallJobsTest.java
+          java -cp build/host/java-classes dev.idroid.panel.InstallJobsTest
       # The base's ikernel, for the comparison of the two (the guest job). A pull request is
       # checked out merged into its target branch, whose commit is the merge's first parent.
       - name: ikernel of the base
@@ -107,7 +125,10 @@ jobs:
             build/android/ikernel-base
             build/host/locktest
             build/host/pathtest
+            build/host/waittest
             build/host/stattest
+            build/host/torchtest
+            build/host/iokittest
           if-no-files-found: error
 
   fwprep:
@@ -143,7 +164,7 @@ jobs:
           getconf PAGESIZE
           grep -m1 -E '^Features' /proc/cpuinfo
           grep -m1 -E '^CPU part' /proc/cpuinfo
-          file build/android/ikernel build/host/locktest build/host/pathtest || true
+          file build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/torchtest build/host/iokittest || true
       - name: Host tests
         run: |
           scripts/test-host.sh 2>&1 | tee locktest.log
@@ -159,13 +180,46 @@ jobs:
           sudo dmesg 2>/dev/null | tail -5
           exit 0
 
+  guest-kept:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      hit: ${{ steps.kept.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v7
+      # git's own list of those files (path, mode, content), so that a renamed source is
+      # another key as a changed one is: a program is named after its source. The installer's
+      # headers are what tests/guest/installtxn.m tests, and it includes them; a test that
+      # includes a file from elsewhere needs that file named here.
+      - id: key
+        run: |
+          INPUTS=$(git ls-files -s -- tests/guest tests/abi 'guest/installer/*.h' \
+            scripts/build-guest.sh scripts/test-abi.sh scripts/abi-compare.py .github/workflows/test.yml)
+          [ -n "$INPUTS" ]
+          echo "key=guest-$(echo "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: kept
+        with:
+          path: build/guest
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
   guest-build:
+    needs: guest-kept
+    if: needs.guest-kept.outputs.hit != 'true'
     runs-on: xcode-27
     timeout-minutes: 20
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
+      - name: Installer transaction tests (macOS)
+        run: |
+          mkdir -p build/host
+          xcrun --sdk macosx clang -Wall -fobjc-arc -framework Foundation \
+            tests/guest/installtxn.m -o build/host/install-transaction
+          build/host/install-transaction
       - name: Guest tests (arm64e, iOS SDK)
         run: |
           scripts/build-guest.sh
@@ -182,7 +236,11 @@ jobs:
           if-no-files-found: error
 
   guest:
-    needs: [build, guest-build]
+    needs: [build, guest-kept, guest-build]
+    # guest-build skipped is the kept programs found; without this a skipped need skips this.
+    if: >-
+      !cancelled() && needs.build.result == 'success' && needs.guest-kept.result == 'success'
+      && (needs.guest-build.result == 'success' || needs.guest-build.result == 'skipped')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     env:
@@ -198,10 +256,25 @@ jobs:
         with:
           name: android-arm64
           path: build
+      # The kept guest programs, or the ones guest-build has just made, which are kept here:
+      # saved and read on Linux alike, and only after guest-build passed (its tests on XNU).
+      # Kept ones that went between guest-kept's look and this (GitHub drops old caches) leave
+      # no artifact to take either, and the download fails: run it again.
+      - uses: actions/cache/restore@v6
+        id: kept
+        with:
+          path: build/guest
+          key: ${{ needs.guest-kept.outputs.key }}
       - uses: actions/download-artifact@v8
+        if: steps.kept.outputs.cache-hit != 'true'
         with:
           name: guest
           path: build/guest
+      - uses: actions/cache/save@v6
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          path: build/guest
+          key: ${{ needs.guest-kept.outputs.key }}
       - name: Room for the firmware
         run: |
           # The IPSW (11.4 GB) and the root made of it (22 GB) are there together.
@@ -210,7 +283,7 @@ jobs:
           [ "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40 ]
       - name: fwprep
         run: |
-          chmod 755 build/android/ikernel build/host/locktest build/host/pathtest build/guest/*
+          chmod 755 build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/iokittest build/guest/*
           [ ! -e build/android/ikernel-base ] || chmod 755 build/android/ikernel-base
           scripts/build-fwprep.sh host
       - name: IPSW

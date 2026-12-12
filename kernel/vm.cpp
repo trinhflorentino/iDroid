@@ -319,8 +319,10 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
       addr = 0;
     }
     if (!addr) return 3;  // KERN_NO_SPACE
-  } else if (!range_in_guest(addr, len) || (addr & (kPage - 1))) {
+  } else if (addr < kGuestLo || (addr & (kPage - 1))) {
     return 1;  // KERN_INVALID_ADDRESS
+  } else if (!range_in_guest(addr, len)) {
+    return 3;  // KERN_NO_SPACE (e.g. macOS libmalloc 40-bit fixed pointer-range probe)
   } else if (!(flags & 0x4000) && !is_free(addr, len)) {
     return 3;
   }

@@ -42,11 +42,24 @@ trap::Sys getppid();
 // The guest path of a process's executable (false: no such process).
 bool path_of(int32_t pid, char* out, size_t cap);
 int32_t ppid_of(int32_t pid);
-// iDroid currently runs all guest processes in launchd's process group.
+// Default process group for launchd (pid 1).
 inline constexpr int32_t kProcessGroup = 1;
+trap::Sys setsid();
+trap::Sys getsid(int32_t pid);
+trap::Sys setpgid(int32_t pid, int32_t pgid);
+trap::Sys getpgid(int32_t pid);
+int32_t pgid_of(int32_t pid);
+int32_t host_pgid_of_guest(int32_t guest_pgid);
+int32_t guest_pgid_of_host(int32_t host_pgid);
 // The task index of a live process (-1: none or exited).
 int task_of_pid(int32_t pid);  // -1: no such process
 int32_t host_pid_of(int32_t pid);  // -1: no such process
+int32_t guest_pid_of(int32_t host_pid);  // -1: not a guest process
+int32_t guest_pid_of_signal_safe(int32_t host_pid);  // lock-free scan safe inside signal handlers
+void reap_auto_reaped_children();  // reap zombies when guest sets SIGCHLD SIG_IGN/SA_NOCLDWAIT
+bool take_child_exited();          // lock-free check-and-clear of child-exited flag for self
+// The guest's memorystatus level under host memory pressure (see proc.cpp: shed_under_pressure).
+int32_t memorystatus_level();
 // Finds children of this process that died without saying so (see proc.cpp). Returns
 // whether it has children that run.
 bool poll_children();
@@ -64,6 +77,8 @@ inline constexpr uint32_t kAuthIdNone = UINT32_MAX - 100;  // Darwin KAUTH_UID_N
 // settid: the calling thread takes uid/gid as its identity, or goes back to the
 // process's when uid is kAuthIdNone. Returns 0 or a Darwin errno.
 int assume_identity(uint32_t uid, uint32_t gid);
+// Whether the calling thread acts as an identity it assumed (settid), not as its process.
+bool assumed_identity();
 // --guest-env KEY=VALUE: added to the environment of every program spawned or exec'd
 // (debugging: OS_ACTIVITY_DT_MODE=1 sends os_log to stderr, which the trap log shows).
 extern const char* g_guest_env[16];
@@ -79,6 +94,10 @@ extern const char* g_panel_env;
 inline constexpr uint32_t kNoPersona = 0xffffffffu;
 inline constexpr uint32_t kSystemPersona = 99;  // PERSONA_SYSTEM_UID
 uint32_t persona_of_pid(int32_t pid);
+// The audit session id (au_asid_t) of this process or another (default 100000).
+int32_t asid();
+void set_asid(int32_t id);
+int32_t asid_of_pid(int32_t pid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);

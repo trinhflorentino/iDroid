@@ -10,11 +10,11 @@ namespace idroid::darwin {
 // errno (Darwin values; suffixed to avoid the host's macros).
 enum : int {
   EPERM_ = 1, ENOENT_ = 2, ESRCH_ = 3, EINTR_ = 4, EIO_ = 5, EBADF_ = 9, ECHILD_ = 10,
-  EDEADLK_ = 11, ENOMEM_ = 12, EACCES_ = 13, EFAULT_ = 14, EBUSY_ = 16, EEXIST_ = 17,
+  EDEADLK_ = 11, ENOMEM_ = 12, EACCES_ = 13, EFAULT_ = 14, EBUSY_ = 16, EEXIST_ = 17, EXDEV_ = 18,
   ENXIO_ = 6, ENOTDIR_ = 20, EISDIR_ = 21, EINVAL_ = 22, EMFILE_ = 24, ENOTTY_ = 25, ENOSPC_ = 28,
   ESPIPE_ = 29, EROFS_ = 30, EPIPE_ = 32, ERANGE_ = 34, EAGAIN_ = 35, EINPROGRESS_ = 36,
   EALREADY_ = 37, ENOTSOCK_ = 38, ENOPROTOOPT_ = 42, EPROTONOSUPPORT_ = 43,
-  ENOTSUP_ = 45, EAFNOSUPPORT_ = 47, ETIMEDOUT_ = 60,
+  ENOTSUP_ = 45, EAFNOSUPPORT_ = 47, EADDRNOTAVAIL_ = 49, ETIMEDOUT_ = 60,
   ECONNREFUSED_ = 61, ELOOP_ = 62, ENAMETOOLONG_ = 63, ENOTEMPTY_ = 66, ENOLCK_ = 77,
   ENOSYS_ = 78, EOVERFLOW_ = 84, ECANCELED_ = 89, ENOATTR_ = 93, EOPNOTSUPP_ = 102,
   EOWNERDEAD_ = 105,
@@ -70,6 +70,7 @@ static_assert(sizeof(stat64_) == 144);
 struct stat;
 namespace idroid::darwin {
 void stat_from_linux(const struct ::stat& in, stat64_* out);
+inline constexpr char kBlobLinks[] = "user.idroid.bloblinks";
 // Darwin's dev_t from Linux's: the major in the top 8 bits, the minor in the low 24.
 int32_t dev_from_linux(uint64_t dev);
 
@@ -88,5 +89,12 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
 // BSD file flags (chflags/fchflags, e.g. UF_DATAVAULT), persisted in user.idroid.flags.
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow = true);
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true);
+// True when running a macOS guest whose immutable System trees carry SF_RESTRICTED.
+extern bool g_macos_ssv;
+// True when a guest path, host path, or open fd targets the read-only sealed macOS System
+// volume (/System outside /System/Volumes/Data, /usr, /bin, /sbin).
+bool is_macos_sealed_guest_path(const char* guest_path);
+bool is_macos_sealed_host_path(const char* host_path);
+bool is_macos_sealed_fd(int fd);
 
 }

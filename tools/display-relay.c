@@ -22,10 +22,36 @@
 
 enum { kMaxFds = 64 };
 
+// A fence the app handed us can hit the relay's own limit on descriptors in flight.
+// The relay has its own thread, so settle that fence before forwarding the release.
+static ssize_t retry_release(int from, int to, char* data, ssize_t size, struct msghdr* msg) {
+  if (errno != ETOOMANYREFS || size != sizeof(struct DisplayPacket)) return -1;
+  struct DisplayPacket packet;
+  memcpy(&packet, data, sizeof packet);
+  if (packet.magic != kDisplayReleased || packet.b != kDisplayReleaseFence) return -1;
+  struct cmsghdr* c = CMSG_FIRSTHDR(msg);
+  if (!c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
+      c->cmsg_len != CMSG_LEN(sizeof(int)) || CMSG_NXTHDR(msg, c))
+    return -1;
+  int fence;
+  memcpy(&fence, CMSG_DATA(c), sizeof fence);
+  // Closing either connection must wake the relay even if the fence never signals.
+  struct pollfd wait[] = {{fence, POLLIN, 0}, {to, POLLRDHUP, 0}, {from, POLLRDHUP, 0}};
+  int ready;
+  do ready = poll(wait, 3, -1);
+  while (ready < 0 && errno == EINTR);
+  if (ready <= 0 || wait[1].revents || wait[2].revents || !(wait[0].revents & POLLIN)) return -1;
+  packet.b = 0;
+  ssize_t sent;
+  do sent = send(to, &packet, sizeof packet, MSG_NOSIGNAL);
+  while (sent < 0 && errno == EINTR);
+  return sent;
+}
+
 // One packet from `from` to `to`. 0 once either end is gone.
 static int carry(int from, int to) {
   char data[8192];
-  char control[CMSG_SPACE(sizeof(int) * kMaxFds)];
+  _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int) * kMaxFds)];
   struct iovec iov = {data, sizeof data};
   struct msghdr msg = {0};
   msg.msg_iov = &iov;
@@ -38,10 +64,13 @@ static int carry(int from, int to) {
   if (n <= 0) return 0;
   // The control data goes on as it came: the descriptors in it are this process's now.
   iov.iov_len = (size_t)n;
-  msg.msg_flags = 0;
-  ssize_t sent;
-  do sent = sendmsg(to, &msg, MSG_NOSIGNAL);
-  while (sent < 0 && errno == EINTR);
+  ssize_t sent = -1;
+  if (!(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+    msg.msg_flags = 0;
+    do sent = sendmsg(to, &msg, MSG_NOSIGNAL);
+    while (sent < 0 && errno == EINTR);
+    if (sent < 0) sent = retry_release(from, to, data, n, &msg);
+  }
   for (struct cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
     if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
     int count = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));

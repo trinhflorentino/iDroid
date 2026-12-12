@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import java.util.Locale;
+
+/**
+ * The one card-and-row kit the settings and the first-run guide are built from, so that a
+ * new setting or a new step looks like every other. Colours come from res/values/colors.xml
+ * and the sizes below; nothing here draws a colour of its own.
+ *
+ * The pieces the two screens share: a card of rows ({@link #card}), a row ({@link #row}),
+ * a line of a check ({@link #check}), a block of code ({@link #code}), a button
+ * ({@link #button}), and a bar of progress ({@link #progress}). The first-run guide's own
+ * layout helpers ({@link #text}, {@link #paragraph}, {@link #label}) ride along, because the
+ * guide is nothing but these.
+ */
+final class Ui {
+    final Activity a;
+    final int bg, card, line, textPrimary, textSecondary, accent, ok, warn, error;
+    /** The card's corner, and how tall a row stands. */
+    private final int radius, rowHeight;
+
+    Ui(Activity a) {
+        this.a = a;
+        bg = a.getColor(R.color.bg);
+        card = a.getColor(R.color.card);
+        line = a.getColor(R.color.line);
+        textPrimary = a.getColor(R.color.text_primary);
+        textSecondary = a.getColor(R.color.text_secondary);
+        accent = a.getColor(R.color.accent);
+        ok = a.getColor(R.color.ok);
+        warn = a.getColor(R.color.warn);
+        error = a.getColor(R.color.error);
+        radius = dp(12);
+        rowHeight = dp(52);
+    }
+
+    int dp(float v) {
+        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, a.getResources().getDisplayMetrics()));
+    }
+
+    /**
+     * Keeps a page's single column to a comfortable width on a large screen: a list stretched
+     * over a tablet reads worse than one with margins. Below that width nothing changes.
+     */
+    void column(LinearLayout body) {
+        if (a.getResources().getConfiguration().screenWidthDp <= 600) return;
+        android.widget.FrameLayout.LayoutParams p = new android.widget.FrameLayout.LayoutParams(dp(600),
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT);
+        p.gravity = Gravity.CENTER_HORIZONTAL;
+        body.setLayoutParams(p);
+    }
+
+    /** The guide's words, for the device the app is now (Device.words). */
+    CharSequence words(CharSequence s) {
+        return Device.current(a).words(s);
+    }
+
+    // ---- text ----
+
+    /** A plain label in the given size and colour. */
+    TextView label(LinearLayout parent, CharSequence s, float sp, int color) {
+        TextView t = new TextView(a);
+        t.setText(s);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        t.setLineSpacing(0, 1.15f);
+        parent.addView(t);
+        return t;
+    }
+
+    /** A line of the guide's prose, spaced from what is above it by {@code top}. */
+    TextView text(LinearLayout parent, CharSequence s, float sp, int color, int top) {
+        TextView t = new TextView(a);
+        t.setText(words(s));
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        t.setTextColor(color);
+        t.setLineSpacing(0, 1.2f);
+        parent.addView(t, wrap(top));
+        return t;
+    }
+
+    /** A grey paragraph under a card (the about and license pages). */
+    void paragraph(LinearLayout parent, CharSequence s) {
+        TextView t = label(parent, s, 14, textSecondary);
+        t.setPadding(dp(4), dp(16), dp(4), 0);
+    }
+
+    // ---- cards and rows ----
+
+    /** A card of rows, with a heading above it if one is given. Added to {@code body}. */
+    LinearLayout card(LinearLayout body, String heading) {
+        if (heading != null) {
+            TextView h = label(body, heading.toUpperCase(Locale.getDefault()), 13, textSecondary);
+            h.setPadding(dp(16), dp(24), dp(16), 0);
+        }
+        LinearLayout g = new LinearLayout(a);
+        g.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bgDrawable = new GradientDrawable();
+        bgDrawable.setColor(card);
+        bgDrawable.setCornerRadius(radius);
+        g.setBackground(bgDrawable);
+        g.setClipToOutline(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(heading != null ? 8 : 20);
+        body.addView(g, lp);
+        return g;
+    }
+
+    /**
+     * A row of a card: its label, a line under it if given (returned, to change), a chevron
+     * and a tap. The separator above a row after the first is the card's own hairline.
+     */
+    TextView row(LinearLayout group, String label, String detail, View.OnClickListener click) {
+        separator(group);
+        LinearLayout r = new LinearLayout(a);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(dp(16), dp(12), dp(12), dp(12));
+        r.setMinimumHeight(rowHeight);
+        r.setBackground(ripple());
+        if (click != null) r.setOnClickListener(click);
+        LinearLayout texts = new LinearLayout(a);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        label(texts, label, 17, textPrimary);
+        TextView d = detail != null ? label(texts, detail, 13, textSecondary) : null;
+        r.addView(texts, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        r.addView(chevron());
+        group.addView(r);
+        return d;
+    }
+
+    /**
+     * A row that carries a view on its right instead of a chevron (a switch, a value): the
+     * label on the left, the view on the right, the whole row tappable if asked.
+     */
+    void controlRow(LinearLayout group, String label, String detail, View control, View.OnClickListener click) {
+        separator(group);
+        LinearLayout r = new LinearLayout(a);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(dp(16), dp(8), dp(16), dp(8));
+        r.setMinimumHeight(rowHeight);
+        if (click != null) {
+            r.setBackground(ripple());
+            r.setOnClickListener(click);
+        }
+        LinearLayout texts = new LinearLayout(a);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        label(texts, label, 17, textPrimary);
+        if (detail != null) label(texts, detail, 13, textSecondary);
+        r.addView(texts, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        r.addView(control);
+        group.addView(r);
+    }
+
+    /**
+     * A row that is on or off: the label and its explanation on the left, a switch on the
+     * right, and a tap anywhere on the row flipping it. What the settings use for a choice
+     * with two states, instead of a row whose detail words change.
+     */
+    android.widget.Switch switchRow(LinearLayout group, String label, String detail, boolean on,
+                                    android.widget.CompoundButton.OnCheckedChangeListener changed) {
+        android.widget.Switch toggle = new android.widget.Switch(a);
+        toggle.setChecked(on);
+        toggle.setOnCheckedChangeListener(changed);
+        controlRow(group, label, detail, toggle, v -> toggle.toggle());
+        return toggle;
+    }
+
+    /** A grey note at the foot of a card: what applies at the next boot, a default, a caveat. */
+    void footer(LinearLayout card, CharSequence note) {
+        TextView t = label(card, note, 13, textSecondary);
+        t.setPadding(dp(16), dp(2), dp(16), dp(14));
+    }
+
+    /** A line of a check: a mark in the colour of the verdict, what was checked, the finding. */
+    void check(LinearLayout body, CharSequence label, String finding, int color) {
+        LinearLayout row = new LinearLayout(a);
+        TextView mark = new TextView(a);
+        mark.setText(color == ok ? "✓" : color == error ? "✕" : "!");
+        mark.setTextColor(color);
+        mark.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        mark.setTypeface(Typeface.DEFAULT_BOLD);
+        mark.setMinWidth(dp(28));
+        row.addView(mark);
+        LinearLayout words = new LinearLayout(a);
+        words.setOrientation(LinearLayout.VERTICAL);
+        TextView l = new TextView(a);
+        l.setText(words(label));
+        l.setTextColor(textPrimary);
+        l.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        l.setTypeface(Typeface.DEFAULT_BOLD);
+        words.addView(l);
+        TextView f = new TextView(a);
+        f.setText(words(finding));
+        f.setTextColor(color == ok ? textSecondary : color);
+        f.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        words.addView(f);
+        row.addView(words, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        body.addView(row, wrap(dp(16)));
+    }
+
+    /** A block of code: monospaced, selectable, on the card's own colour. */
+    TextView code(LinearLayout parent, String s) {
+        TextView t = text(parent, s, 12, textPrimary, dp(12));
+        t.setTypeface(Typeface.MONOSPACE);
+        t.setTextIsSelectable(true);
+        GradientDrawable bgDrawable = new GradientDrawable();
+        bgDrawable.setColor(card);
+        bgDrawable.setCornerRadius(dp(8));
+        t.setBackground(bgDrawable);
+        t.setPadding(dp(12), dp(10), dp(12), dp(10));
+        return t;
+    }
+
+    /** A bar of progress, from 0 to 1000 (a permille), added to {@code parent}. */
+    android.widget.ProgressBar progress(LinearLayout parent, int top) {
+        android.widget.ProgressBar p = new android.widget.ProgressBar(a, null, android.R.attr.progressBarStyleHorizontal);
+        p.setMax(1000);
+        p.setProgressTintList(ColorStateList.valueOf(accent));
+        p.setProgressBackgroundTintList(ColorStateList.valueOf(line));
+        parent.addView(p, wrap(top));
+        return p;
+    }
+
+    // ---- buttons (the guide's own) ----
+
+    /** A secondary button: the card's colour, the accent's words. */
+    Button button(LinearLayout parent, String label, View.OnClickListener click) {
+        Button b = new Button(a);
+        b.setText(words(label));
+        b.setAllCaps(false);
+        b.setOnClickListener(click);
+        b.setBackgroundTintList(ColorStateList.valueOf(card));
+        b.setTextColor(accent);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(8);
+        lp.rightMargin = dp(8);
+        parent.addView(b, lp);
+        return b;
+    }
+
+    /** The guide's forward button: filled with the accent. */
+    void primary(Button b) {
+        b.setAllCaps(false);
+        b.setBackgroundTintList(ColorStateList.valueOf(accent));
+        b.setTextColor(Color.BLACK);
+        b.setMinWidth(dp(120));
+    }
+
+    /** The guide's back button: flat, in the secondary grey. */
+    void flat(Button b) {
+        b.setAllCaps(false);
+        b.setBackgroundTintList(ColorStateList.valueOf(bg));
+        b.setTextColor(textSecondary);
+    }
+
+    // ---- the pieces both screens reach for ----
+
+    /** A full-width layout parameter with a top margin. */
+    LinearLayout.LayoutParams wrap(int top) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = top;
+        return lp;
+    }
+
+    /** The hairline above a row, inset from the card's edge, when the card already has one. */
+    private void separator(LinearLayout group) {
+        if (group.getChildCount() == 0) return;
+        View v = new View(a);
+        v.setBackgroundColor(line);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1);
+        lp.leftMargin = dp(16);
+        group.addView(v, lp);
+    }
+
+    private TextView chevron() {
+        TextView chevron = new TextView(a);
+        chevron.setText("›");
+        chevron.setTextSize(22);
+        chevron.setTextColor(textSecondary);
+        chevron.setPadding(dp(8), 0, 0, dp(2));
+        // The row's own words say where it goes; the glyph itself is punctuation to a reader.
+        chevron.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        return chevron;
+    }
+
+    private Drawable ripple() {
+        return new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), null,
+                new ColorDrawable(textPrimary));
+    }
+
+    // ---- the glass sheet (the install history, the guest quick actions) ----
+
+    /**
+     * The rounded sheet a dialog floats on: the palette's glass, a hairline round it. The
+     * install history and the guest quick actions both use this one, so the two read alike.
+     */
+    GradientDrawable sheet(int radius) {
+        return glass(radius, a.getColor(R.color.glass_top), a.getColor(R.color.glass_bottom),
+                a.getColor(R.color.glass_line));
+    }
+
+    /**
+     * A rounded sheet of the two colours (top then bottom): a tile, a card, a dialog's back.
+     */
+    static GradientDrawable glass(int radius, int top, int bottom) {
+        return glass(radius, top, bottom, 0x77ffffff);
+    }
+
+    private static GradientDrawable glass(int radius, int top, int bottom, int stroke) {
+        GradientDrawable bgDrawable = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[] {top, bottom});
+        bgDrawable.setCornerRadius(radius);
+        bgDrawable.setStroke(1, stroke);
+        return bgDrawable;
+    }
+
+    /**
+     * A single-choice list on the app's own dark card, its chosen item in the accent's
+     * colour: what the settings' "rendering quality", "interface size" and GPU mode use,
+     * instead of the system's light dialog.
+     */
+    void choose(CharSequence title, String[] labels, int checked, ChoiceChoice picked) {
+        AlertDialog.Builder b = new AlertDialog.Builder(a, R.style.Idroid_Dialog);
+        if (title != null) b.setTitle(title);
+        b.setSingleChoiceItems(labels, checked, (dialog, which) -> {
+            dialog.dismiss();
+            picked.onChoice(which);
+        });
+        b.setNegativeButton(android.R.string.cancel, null);
+        b.show();
+    }
+
+    interface ChoiceChoice {
+        void onChoice(int which);
+    }
+}

@@ -224,7 +224,9 @@ async function prepareReview({ github, context, core, env = process.env }) {
     core.setOutput('should_review', 'false');
     const request = requestContext(context, env);
     const { data: pull } = await github.rest.pulls.get(request);
-    const reason = skipReason(pull);
+    // Another run's review of this pull request may have failed since the sweep selected
+    // it; only a run by hand for this pull request retries after codex-review:error.
+    const reason = skipReason(pull, { skipErrorLabel: env.RETRY_ERROR !== 'true' });
     if (reason) return skip(core, reason);
 
     const digest = policyDigest(env.GITHUB_WORKSPACE);

@@ -221,7 +221,7 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       proc::Cred cr{};
       if (pid < 0 || !proc::cred_of_pid(pid, &cr)) return 0;
       int32_t v[8] = {-1, static_cast<int32_t>(cr.euid), static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
-                      static_cast<int32_t>(cr.rgid), pid, pid, 1};
+                      static_cast<int32_t>(cr.rgid), pid, proc::asid_of_pid(pid), 1};
       memcpy(out, v, 32);
       return 8;
     }
@@ -539,6 +539,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint64_t size = arg<uint64_t>(rq, 8), mask = arg<uint64_t>(rq, 16);
       uint32_t flags = arg<uint32_t>(rq, 24);
       int32_t cur = arg<int32_t>(rq, 40);
+      int target_task = static_cast<int>(rq.kobj_data);
       if (rq.nports && rq.ports[0]) {
         uint64_t idx = 0;
         if (ipc::kobject_of(rq.ports[0], &idx) != Kobj::kMemEntry) {
@@ -546,8 +547,26 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
           n = r.simple(KERN_INVALID_ARGUMENT);
           return 0;
         }
-        int kr = memobj::map_entry(idx, &addr, size, mask, flags, arg<uint64_t>(rq, 28),
-                                   arg<int32_t>(rq, 36) != 0, cur & 7);
+        int kr = (target_task != ipc::current_task())
+                     ? memobj::map_entry_remote(target_task, idx, &addr, size, mask, flags,
+                                                arg<uint64_t>(rq, 28), arg<int32_t>(rq, 36) != 0, cur & 7)
+                     : memobj::map_entry(idx, &addr, size, mask, flags, arg<uint64_t>(rq, 28),
+                                         arg<int32_t>(rq, 36) != 0, cur & 7);
+        n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &addr, 8);
+        return 0;
+      }
+      if (target_task != ipc::current_task()) {
+        uint64_t msz = size;
+        uint32_t mport = 0;
+        int kr = memobj::make_entry(&msz, 0, static_cast<uint32_t>(cur & 7) | 0x020000u /*NAMED_CREATE*/, 0, &mport);
+        if (!kr) {
+          uint64_t idx = 0;
+          if (ipc::kobject_of(mport, &idx) == Kobj::kMemEntry)
+            kr = memobj::map_entry_remote(target_task, idx, &addr, size, mask, flags, 0, false, cur & 7);
+          else
+            kr = KERN_INVALID_ARGUMENT;
+          ipc::port_deallocate(mport);
+        }
         n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &addr, 8);
         return 0;
       }
@@ -563,7 +582,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint64_t src = arg<uint64_t>(rq, 28);
       bool copy = arg<int32_t>(rq, 36) != 0;
       int cur = 0, max = 0;
-      int kr = memobj::remap(&addr, size, mask, flags, src, copy, &cur, &max);
+      int target_task = static_cast<int>(rq.kobj_data);
+      int kr = (target_task != ipc::current_task())
+                   ? memobj::remap_remote(target_task, &addr, size, mask, flags, src, copy, &cur, &max)
+                   : memobj::remap(&addr, size, mask, flags, src, copy, &cur, &max);
       if (kr) {
         n = r.simple(kr);
       } else {
@@ -774,6 +796,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   // Routines that only need success: set-calls and policy hints.
   switch (rq.id) {
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
+    case gen::MIG_task_policy_set:
     case gen::MIG_thread_policy_set:
     case gen::MIG_thread_policy:
     case gen::MIG_mach_port_set_attributes:

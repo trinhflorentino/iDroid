@@ -950,6 +950,7 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
 }
 
 int kq_from_fd(int fd) {
+  if (fd < 0) return -1;
   for (int i = 0; i < g_kq_end; ++i)
     if (g_kqs[i].used && g_kqs[i].fd == fd) return i;
   return -1;
@@ -1022,7 +1023,7 @@ int reclaim_workloops() {
   int freed = 0;
   for (int i = 0; i < g_kq_end; ++i) {
     Kq& q = g_kqs[i];
-    if (!q.used || q.workq || q.fd >= 0 || i == g_workq_kq) continue;  // not a workloop
+    if (!q.used || q.workq || q.fd != -1 || i == g_workq_kq) continue;  // not a workloop
     if (q.held || q.servicing || q.requested || q.owner || q.knote_head) continue;
     q.used = false;
     q.wl_id = 0;
@@ -1038,7 +1039,7 @@ int find_workloop(uint64_t id, bool create) {
     if (hit >= 0) return hit;
   } else {
     for (int i = 0; i < g_kq_end; ++i)
-      if (g_kqs[i].used && !g_kqs[i].workq && g_kqs[i].fd < 0 && g_kqs[i].wl_id == 0) return i;
+      if (g_kqs[i].used && !g_kqs[i].workq && g_kqs[i].fd == -1 && g_kqs[i].wl_id == 0) return i;
   }
   if (!create) return -1;
   for (int pass = 0; pass < 2; ++pass) {
@@ -1309,9 +1310,19 @@ void socket_connecting(int fd) {
   }
 }
 
+void fd_replaced(int fd) {
+  if (fd < 0) return;
+  KevHold h;
+  update_epoll(fd);  // the old file's registration went with it: MOD fails, ADD takes the new one
+}
+
 void fd_closed(int fd) {
   if (fd < 0) return;
   KevHold h;
+  // A later socket may reuse this kqueue's fd. Don't signal the socket or
+  // close it in a forked child. -1 is reserved for workloops and workqueues.
+  int queue = kq_from_fd(fd);
+  if (queue >= 0) g_kqs[queue].fd = -2;
   set_sock_connecting(fd, false);
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];

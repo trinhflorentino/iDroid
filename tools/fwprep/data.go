@@ -333,7 +333,14 @@ func dataCmd(args []string) error {
 	ikernel := fl.String("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk")
 	lockscreen := fl.Bool("lockscreen", false, "keep the phone's lock screen")
 	fl.Parse(args)
-	if *root == "" || *ikernel == "" || fl.NArg() != 0 {
+	if *root == "" || fl.NArg() != 0 {
+		usage()
+	}
+	if b, err := os.ReadFile(filepath.Join(*root, "System/Library/CoreServices/SystemVersion.plist")); err == nil &&
+		bytes.Contains(b, []byte("macOS")) {
+		return prepareMacOSData(*root)
+	}
+	if *ikernel == "" {
 		usage()
 	}
 	return prepareData(*root, *ikernel, *lockscreen)

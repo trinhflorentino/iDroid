@@ -14,8 +14,11 @@
 #include <string>
 
 #include "battery.h"
+#include "darwin.h"
 #include "gpu.h"
 #include "hostlink.h"
+#include "identity.h"
+#include "torch.h"
 #include "commpage.h"
 #include "loader.h"
 #include "log.h"
@@ -42,8 +45,8 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--panel-port N] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
-          "[--scratch DIR] [--battery-socket PATH] "
+          "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
+          "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -81,10 +84,12 @@ int main(int argc, char** argv) {
     sigaction(SIGSYS, &sa, nullptr);
   }
   const char* root = nullptr;
+  const char* display = nullptr;
   const char* gpu_record = nullptr;
   const char* gpu_host = nullptr;
   const char* scratch = nullptr;
   const char* battery_socket = nullptr;
+  const char* torch_socket = nullptr;
   int first_pid = -1;
   const char* envs[64];
   int nenv = 0;
@@ -116,8 +121,23 @@ int main(int argc, char** argv) {
       probe_add(addr, hits, reg, off, off2);
     }
     else if (!strcmp(argv[i], "--pid") && i + 1 < argc) first_pid = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--phone-display") && i + 1 < argc) display = argv[++i];
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--panel") && i + 1 < argc) {
+      unsigned pw = 0, ph = 0, ppi = 0;
+      const int n = sscanf(argv[++i], "%ux%u@%u", &pw, &ph, &ppi);
+      if (n >= 2 && pw >= 320 && pw <= 4096 && ph >= 320 && ph <= 4096) {
+        iokit::g_panel_width = pw;
+        iokit::g_panel_height = ph;
+        if (n == 3 && ppi >= 120 && ppi <= 1000) iokit::g_panel_ppi = ppi;
+      }
+    }
     else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) battery_socket = argv[++i];
+    else if (!strcmp(argv[i], "--touch-rotate") && i + 1 < argc) {
+      const int deg = atoi(argv[++i]);
+      if (deg == 0 || deg == 90 || deg == 180 || deg == 270) iokit::g_touch_rotate = deg;
+    }
+    else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
       // takes its display's beat from its default (60 a second) or from this variable of its
@@ -145,6 +165,17 @@ int main(int argc, char** argv) {
   log_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  if (display) {
+    if (!identity::configure_display(display)) usage();
+    // 和 --panel 共用显示时序更新，避免缩放后仍上报固件的原始尺寸。
+    const auto& phone = identity::get();
+    iokit::g_panel_width = phone.panel_width;
+    iokit::g_panel_height = phone.panel_height;
+    iokit::g_panel_ppi = phone.panel_ppi;
+  }
+  // Determine System-volume seal policy once from the host-selected guest root and preserve
+  // it across all guest fork/exec calls (never derived from guest Mach-O metadata).
+  darwin::g_macos_ssv = identity::mac();
   {
     // The volume link's socket, beside the root (the app's files directory): a filesystem
     // socket there is this app's alone, its directory being 0700.
@@ -167,10 +198,13 @@ int main(int argc, char** argv) {
     }
   }
   shm::init();
+  iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   iokit::init();
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
     logf("ikernel: battery link: no initial reading");
+  torch::init();  // before the first fork: shared torch state and requests
+  if (torch_socket) hostlink::serve_torch(torch_socket);
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;

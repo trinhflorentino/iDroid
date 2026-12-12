@@ -31,6 +31,9 @@ struct Props {
   Plane planes[4];
 };
 
+// Derives missing stride/size fields and checks that explicit strides and sizes hold every row's elements.
+bool layout(Props& p);
+
 // Creates the shared table (first process, before any fork).
 void init();
 // Forgets this process's mappings (exec: the address space is gone).

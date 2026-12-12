@@ -34,7 +34,7 @@ each other:
 | 1 | Metal/Apple GPUs return zero when reading a `DontCare` colour attachment; Vulkan `LOAD_OP_DONT_CARE` returns prior memory on Adreno. | `pass.rs` (`target()`): rewrite `DONT_CARE` colour loads to `VK_ATTACHMENT_LOAD_OP_CLEAR` (clear value `0`). | **Strictly required** (Metal vs. Vulkan semantics). |
 | 2 | Metal orders framebuffer fetch in primitive order even for overlapping triangles inside one draw call; Vulkan subpass barriers only order separate draws. | `floor.rs`, `device.rs`, `render_pass.rs`, `render.rs`: enable `VK_EXT_rasterization_order_attachment_access` (colour feature) and set the matching subpass and pipeline colour-blend flags on the own-inputs path. | **Strictly required** (Metal vs. Vulkan semantics). |
 | 3 | First in-place read after render pass load/clear lacked an explicit in-pass `BY_REGION` barrier. | `render_encoder.rs` (`in_place_ordered()`): emit the `BY_REGION` `COLOR_ATTACHMENT_WRITE → INPUT_ATTACHMENT_READ` barrier when `self.in_place_owed \|\| !self.drew`. | **Subsumed on two-subpass passes** by the `0 → 1` dependency; still acts as a defensive load-to-first-read barrier on single-subpass own-inputs passes (1 colour attachment, 4× MSAA, or devices without `raster_order`). |
-| 4 | Adreno 840 FlexRender driver bug splits clears/writes (SYSMEM) and `subpassLoad` (uninitialized GMEM SRAM) in single-subpass multi-attachment passes. | `render_pass.rs`, `render.rs`, `tests/render_pass.rs`: prepend an empty `subpass 0` + `BY_REGION` `0 → 1` dependency + `vkCmdNextSubpass2` into `subpass 1` for single-sample own-inputs passes with ≥ 2 colour attachments. | **Strictly required** (eliminates the remaining ~12k pixels on Adreno 840). |
+| 4 | Adreno FlexRender driver bug splits clears/writes (SYSMEM) and `subpassLoad` (uninitialized GMEM SRAM) in single-subpass passes (≥ 2 colour attachments on Adreno 840; also 1 colour attachment with `LOAD_OP_LOAD` and low coverage on Adreno 830 / macOS `WindowServer`). | `render_pass.rs`, `render.rs`, `tests/render_pass.rs`: prepend an empty `subpass 0` + `BY_REGION` `0 → 1` dependency + `vkCmdNextSubpass2` into `subpass 1` on `VK_DRIVER_ID_QUALCOMM_PROPRIETARY` for single-sample own-inputs passes with ≥ 1 colour attachment. | **Strictly required** (eliminates the remaining ~12k pixels on Adreno 840 and cursor/window static blocks on Adreno 830). |
 
 ### Why Fixes #1 and #2 Are Independently Necessary
 
@@ -61,7 +61,7 @@ each other:
   before `subpass 1`'s reads (both pure-Vulkan two-subpass tests with zero in-pass
   barriers and Metal tests with in-pass barriers disabled pass with 0 errors).
 - Fix #3 is still kept because **single-subpass** own-inputs passes remain for
-  1-colour-attachment passes and 4× MSAA passes (and for devices without
+  4× MSAA passes (and for non-Qualcomm devices or devices without
   `VK_EXT_rasterization_order_attachment_access`), where `LOAD_OP_CLEAR`
   (`COLOR_ATTACHMENT_WRITE`) directly precedes draw 0's `INPUT_ATTACHMENT_READ` in the
   same subpass. The cost is at most one on-chip `BY_REGION` barrier per pass.
@@ -147,9 +147,10 @@ avoid it.
 
 In `crates/metal2vulkan-runtime/src/render_pass.rs` and `render.rs`:
 
-- **`Shape::two_subpasses()`** returns `true` when all of the following hold:
+- **`Shape::two_subpasses()`** returns `true` (gated on `VK_DRIVER_ID_QUALCOMM_PROPRIETARY`
+  via `Core::adreno_two_subpasses`) when all of the following hold:
   - own-inputs form (`self.inputs.is_some()`),
-  - at least 2 active colour attachments (`self.colors.iter().flatten().count() >= 2`),
+  - at least 1 active colour attachment (`self.colors.iter().flatten().count() >= 1`),
   - no colour or depth/stencil resolve attachments (`self.resolves.is_empty()` and
     `self.depth_stencil_resolve.is_none()`),
   - every attachment is single-sample (`samples == VK_SAMPLE_COUNT_1_BIT`).
@@ -186,13 +187,17 @@ and already stay on GMEM on Adreno 840 (verified 0 errors in standalone testing)
 
 ### Expected Runtime Cost
 
-- **Two-subpass (`Shape::two_subpasses()`)**: Minimal. Applies only to single-sample
-  own-inputs passes with ≥ 2 colour attachments. `subpass 0` has zero draws and connects
-  to `subpass 1` via `BY_REGION`, keeping execution inside on-chip GMEM with no
-  GMEM ↔ SYSMEM flush/reload and only one extra `vkCmdNextSubpass2` command. Passes that
-  previously fell into direct-to-SYSMEM mode now take GMEM binning, which is the only
-  correct on-chip path for `subpassLoad` on Adreno and far cheaper than falling back to
-  copy-form texture copies.
+- **Two-subpass (`Shape::two_subpasses()`)**: Minimal. Applies only on Qualcomm proprietary
+  drivers (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`) to single-sample own-inputs passes with ≥ 1
+  colour attachment. `subpass 0` has zero draws and connects to `subpass 1` via `BY_REGION`,
+  keeping execution inside on-chip GMEM with no GMEM ↔ SYSMEM flush/reload and only one extra
+  `vkCmdNextSubpass2` command. Passes that previously fell into direct-to-SYSMEM mode now take
+  GMEM binning, which is the only correct on-chip path for `subpassLoad` on Adreno and far
+  cheaper than falling back to copy-form texture copies. On Adreno 830 (`driverVer 0x80320040`,
+  Vulkan `1.3.284`), extending `two_subpasses()` from `>= 2` to `>= 1` eliminated uninitialized
+  SRAM static blocks on macOS `WindowServer`'s single-colour `LOAD_OP_LOAD` dirty-rect passes
+  (software cursor trails, Lock Screen clock, TextEdit rounded corners and toolbar) at ~1.1–1.5 ms
+  GPU time per frame.
 - **`DontCare → CLEAR`**: On tiled GPUs, `LOAD_OP_CLEAR` is an on-chip tile clear with no
   external memory read; on direct-mode paths UBWC fast-clear keeps the cost low.
 - **`VK_EXT_rasterization_order_attachment_access`**: Only active on own-inputs subpasses

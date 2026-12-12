@@ -65,6 +65,10 @@ With the filter on, the screen froze shortly after the Home Screen appeared:
    process gets a pipeline or a library compiled, and nothing is drawn any more. Four cores stay
    busy until Android ends the app.
 
+One process's compiles no longer take all four threads (`gpu/patches/reims-vgpu`, "No process's
+compiles take the pool's last thread"): the others get their pipelines on the one that is left.
+The stuck compiles still keep up to three cores busy, so the filter stays off.
+
 To check for it, start the host with `REIMS_VGPU_LOG=warn,reims_vgpu::graphics::compile=debug`
 and look in `gpu-host.log` for compiles that begin and never end.
 
@@ -91,9 +95,18 @@ builds of Turnip turn it on for the same reason). Which one a firmware has canno
 app, so the app has Turnip leave its buffers uncompressed (`TU_DEBUG=noubwc`, run E2): no dots on
 any firmware, at some cost in bandwidth.
 
-Where the firmware's system driver is known to set the hint, `files/gpu-host.args` (which comes
-after the app's options) can turn compression back on with the hint, as run E3 did on the test
-phone:
+On a Galaxy S23 (`SM-S911B`, Android 17 / One UI 9), turning UBWC back on with
+`FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1` caused UI components to flicker during screen
+transitions (App Library, Safari tab overview), while the default `TU_DEBUG=noubwc` rendered
+cleanly.
+
+When the package carries Turnip, Settings → Turnip GPU Mode offers the default **Safe (No UBWC)**,
+**UBWC On + Flag Hint** (run E3), **UBWC On** (Turnip's own hint default), and **Sysmem Fallback**
+(`TU_DEBUG=sysmem,noubwc`). The choice takes effect the next time the host starts with Turnip;
+it does not change driver selection. Return to Safe if a compressed mode shows artifacts.
+
+For debugging, `files/gpu-host.args` still comes after the app's options and can override them.
+For example, to turn compression back on with the hint:
 
 ```
 -v

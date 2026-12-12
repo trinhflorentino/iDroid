@@ -26,6 +26,15 @@ void port_gone(uint64_t index);
 // mach_vm_map of a memory entry (by its index, the kobject data). Returns a kern_return_t.
 int map_entry(uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
               uint64_t offset, bool copy, int cur_prot);
+// Cross-task mach_vm_map / mach_vm_remap into another guest task (mapped lazily on first access).
+int map_entry_remote(int target_task, uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask,
+                     uint32_t flags, uint64_t offset, bool copy, int cur_prot);
+int remap_remote(int target_task, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
+                 uint64_t src, bool copy, int* cur, int* max);
+// Async-signal-safe SIGSEGV hook for lazily realizing cross-task mappings.
+bool on_remote_fault(uint64_t addr);
+// Releases any pending cross-task mappings owned by a dying task.
+void task_gone(int task);
 
 // mach_vm_remap within this task: maps the pages at src again at *addr (file-backed
 // ranges map the same file; others are copied). Returns a kern_return_t.
@@ -35,6 +44,13 @@ int remap(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, uint64_t
 // mach_vm_copy within this task: large aligned, non-overlapping copies use CoW for one
 // private destination mapping and stage the source before copying across writable mappings.
 int vm_copy(uint64_t src, uint64_t size, uint64_t dst);
+
+// madvise(MADV_ZERO) within this task: the whole guest pages [addr, addr + size) read as zeroes
+// after. Whatever the memory is, ikernel does not fault on it. It ends at a page that XNU does
+// not zero, with the reason (a kern_return_t): one that cannot be written (1 if nothing is
+// mapped there, else 2), one of a file (2 if shared, 8 if private), or of a copy not written to
+// yet (8). The pages before it are zeroed, it and those after it are left as they were.
+int zero(uint64_t addr, uint64_t size);
 
 // Async-signal-safe SIGSEGV (SEGV_ACCERR) handler hook: if `addr` lies in a write-protected
 // CoW snapshot range whose logical protection includes PROT_WRITE, restores writable

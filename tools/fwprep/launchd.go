@@ -16,7 +16,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v8\n"
+const launchdPruneVersion = "p1-2-v11\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -209,9 +209,8 @@ var launchdDisabledLabels = []string{
 	"com.apple.DeviceConfigurationAgent",
 	"com.apple.appmanagedfeaturesd",
 
-	// Continuity / AirDrop / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
+	// Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
 	"com.apple.rapportd",
-	"com.apple.sharingd",
 	"com.apple.cloudpaird",
 	"com.apple.coreservices.useractivityd",
 	"com.apple.carkitd",
@@ -230,10 +229,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.networkserviceproxy",
 	"com.apple.symptomsd",
 	"com.apple.pfd",
-	"com.apple.donotdisturbd",
-	"com.apple.liveactivitiesd",
 	"com.apple.mediaanalysisd",
-	"com.apple.photoanalysisd",
 
 	// Widgets / Spotlight / Accessibility / Background indexers.
 	"com.apple.searchd",
@@ -277,6 +273,16 @@ var launchdDisabledLabels = []string{
 //	com.apple.mobile.lockdown: lockdownd keeps the device's name (DeviceName in its
 //	data_ark.plist); Settings' About > Name sets it over /var/run/lockdown.sock, the local
 //	socket launchd makes for it, and without it a new name is not kept.
+//	com.apple.sharingd: it also serves the share sheet's activity list (the Mach service
+//	com.apple.sharing.sharesheet). Without it every app's share sheet presents empty: its
+//	chrome is UIKit's, and the lookup of the service fails (issue #471).
+//	com.apple.donotdisturbd: Focus. Settings' Focus pane reads the modes from its
+//	com.apple.donotdisturb.service: without it the list is empty and no Focus can be set.
+//	com.apple.liveactivitiesd: Live Activities (ActivityKit). The Clock's timers and alarms
+//	are AlarmKit's, which alerts through a Live Activity: without it a timer that ends
+//	shows nothing, and an app's activity never shows on the Lock Screen.
+//	com.apple.photoanalysisd: the Photos widget asks it for featured photos and memories.
+//	Without this on-demand service the widget stays on its gray placeholder.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -286,6 +292,10 @@ var launchdReenabledLabels = []string{
 	"com.apple.chronod",
 	"com.apple.locationd",
 	"com.apple.mobile.lockdown",
+	"com.apple.sharingd",
+	"com.apple.donotdisturbd",
+	"com.apple.liveactivitiesd",
+	"com.apple.photoanalysisd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -443,18 +453,24 @@ var watchDisabledLabels = []string{
 	"com.apple.locationd",
 }
 
-// isWatch says whether the root's firmware is watchOS (SystemVersion.plist's ProductName).
-func isWatch(root string) bool {
+// productName returns SystemVersion.plist's ProductName for root, or "" if unavailable.
+func productName(root string) string {
 	b, err := os.ReadFile(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"))
 	if err != nil {
-		return false
+		return ""
 	}
 	var sv struct{ ProductName string }
 	if _, err := plist.Unmarshal(b, &sv); err != nil {
-		return false
+		return ""
 	}
-	return sv.ProductName == "Watch OS"
+	return sv.ProductName
 }
+
+// isWatch says whether the root's firmware is watchOS (SystemVersion.plist's ProductName).
+func isWatch(root string) bool { return productName(root) == "Watch OS" }
+
+// isMac says whether the root's firmware is macOS (SystemVersion.plist's ProductName).
+func isMac(root string) bool { return productName(root) == "macOS" }
 
 // disabledLabels are the labels disabled on the root's kind of device.
 func disabledLabels(watch bool) []string {
@@ -568,11 +584,16 @@ func ownJobs(root string, lds map[string]any) bool {
 	const service = "com.apple.dnssd.service"
 	_, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
 	if err == nil && services != nil {
+		// Started with the system, not by its first DNS-SD request: libc's lookups reach
+		// mDNSResponder through its own socket, and resolve only once idroid-dns has published
+		// en0's service with its server (guest/dns/idroid-dns.c).
 		job := map[string]any{
 			"Label":            "dev.idroid.dns",
 			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
 			"UserName":         "mobile",
 			"MachServices":     map[string]any{service: true},
+			"RunAtLoad":        true,
+			"KeepAlive":        true,
 		}
 		changed = changed || services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job)
 		delete(services, service)
@@ -592,6 +613,11 @@ func jobCmd(args []string) error {
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
+	}
+	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
+	// so `fwprep job` only refreshes shared-cache patches for roots prepared by an older build.
+	if isMac(*root) {
+		return refreshMacCachePatches(*root)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig

@@ -1,0 +1,20 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="nav_wifi">Wi-Fi settings</string>
+    <string name="nav_location">Location settings</string>
+    <string name="nav_switch">Switch system</string>
+    <string name="nav_restart">Hold to restart iOS</string>
+    <string name="nav_unavailable">Shortcut unavailable</string>
+    <string name="nav_control">Control Center</string>
+    <string name="nav_offline">Offline</string>
+    <string name="nav_mobile">Cellular</string>
+    <string name="nav_ethernet">Ethernet</string>
+    <string name="nav_network">Network</string>
+    <string name="nav_online">Online</string>
+    <string name="nav_limited">Unverified</string>
+    <string name="nav_enable_assist">Enable iOS AssistiveTouch</string>
+    <string name="nav_control_hint">Tap for Control Center, hold for Notification Center</string>
+    <string name="nav_title">Guest quick actions</string>
+    <string name="nav_detail">AssistiveTouch, Wi-Fi, location and guest controls</string>
+    <string name="nav_confirm_restart">Restart the current iOS guest?</string>
+</resources>

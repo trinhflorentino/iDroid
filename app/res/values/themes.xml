@@ -2,4 +2,22 @@
 <resources>
     <!-- The panel: black, the whole screen. -->
     <style name="Panel" parent="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
+
+    <!-- The settings and the first-run guide: black with the app's palette, and the app's own
+         dialog style. Widgets the screens create by hand (Switch, SeekBar, ProgressBar,
+         AlertDialog) take their colours from here, so none falls back to the system's accent. -->
+    <style name="Theme.Idroid" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:colorBackground">@color/bg</item>
+        <item name="android:statusBarColor">@color/bg</item>
+        <item name="android:navigationBarColor">@color/bg</item>
+        <item name="android:colorPrimary">@color/bg</item>
+        <item name="android:colorPrimaryDark">@color/bg</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorControlActivated">@color/accent</item>
+        <item name="android:colorControlNormal">@color/text_secondary</item>
+        <item name="android:textColorPrimary">@color/text_primary</item>
+        <item name="android:textColorSecondary">@color/text_secondary</item>
+        <item name="android:alertDialogTheme">@style/Idroid.Dialog</item>
+    </style>
 </resources>

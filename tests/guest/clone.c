@@ -2,6 +2,7 @@
 
 // clonefile of a file and of a directory tree (how the system apps are installed), and
 // the extended stat.
+#include <errno.h>
 #include <fcntl.h>
 #include <removefile.h>
 #include <stdio.h>
@@ -46,6 +47,40 @@ int main(void) {
   rs = stat("/tmp/clone-test/copy", &b);
   printf("by descriptor: %d; size %lld\n", r, (long long)b.st_size);
   bad += r || rs || b.st_size != a.st_size;
+  close(fd);
+
+  // WebKit counts the body once on restart if the hash still has record links.
+  const char* blob = "/tmp/clone-test/NetworkCache/Blobs/hash";
+  const char* record = "/tmp/clone-test/NetworkCache/Records/key-blob";
+  const char* second = "/tmp/clone-test/NetworkCache/Records/second-blob";
+  mkdir("/tmp/clone-test/NetworkCache", 0700);
+  mkdir("/tmp/clone-test/NetworkCache/Blobs", 0700);
+  mkdir("/tmp/clone-test/NetworkCache/Records", 0700);
+  bad += rename("/tmp/clone-test/copy", blob) != 0;
+  // A normal hard link may be denied, but must never silently become a copy.
+  if (link(blob, "/tmp/clone-test/other") == 0) {
+    bad += stat(blob, &a) || stat("/tmp/clone-test/other", &b) || a.st_ino != b.st_ino;
+    unlink("/tmp/clone-test/other");
+  }
+  bad += link(blob, record) != 0;
+  bad += linkat(AT_FDCWD, blob, AT_FDCWD, record, 0) == 0 || errno != EEXIST;
+  bad += linkat(AT_FDCWD, blob, AT_FDCWD, second, 0) != 0;
+  bad += stat(blob, &a) || stat(second, &b) || a.st_ino != b.st_ino || a.st_nlink != 3 ||
+         b.st_nlink != 3 || a.st_size != sizeof data;
+  bad += unlinkat(AT_FDCWD, second, 0) != 0;
+  bad += stat(blob, &a) || a.st_nlink != 2;
+  bad += unlink(record) != 0;
+  bad += stat(blob, &a) || a.st_nlink != 1;
+
+  // Removing the hash first must also leave a live record readable.
+  bad += link(blob, record) != 0;
+  bad += unlink(blob) != 0;
+  fd = open(record, O_RDONLY);
+  bad += fstat(fd, &b) || b.st_nlink != 1;
+  static char body[sizeof data];
+  bad += read(fd, body, sizeof body) != sizeof body || memcmp(body, data, sizeof body);
+  bad += unlink(record) != 0;
+  bad += fstat(fd, &b) || b.st_nlink != 0;
   close(fd);
 
   printf(bad ? "FAILED\n" : "done\n");

@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"maps"
 	"os"
 	"path/filepath"
@@ -524,5 +525,78 @@ func TestRewriteKeptCode(t *testing.T) {
 	binary.LittleEndian.PutUint32(b[m.foff+0x1008:], insnNop)
 	if n, err := rewriteKeptCode(b, []mapping{m}, o, t.TempDir()); n != 0 || err != nil {
 		t.Errorf("another firmware: changed %d, %v", n, err)
+	}
+}
+
+func TestMacCodePatchesAppliedAndNotRestored(t *testing.T) {
+	old := activePatches
+	defer func() {
+		activePatches = old
+		replaced.Lock()
+		replaced.uuid, replaced.words = "", map[uint64]uint32{}
+		replaced.Unlock()
+	}()
+
+	dir := t.TempDir()
+	const macUUID = "c208f2eb29b03d9eba5645fd90e37b16"
+	uuidBytes, err := hex.DecodeString(macUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, 0x2000)
+	copy(b, "dyld_v1  arm64e")
+	copy(b[0x58:], uuidBytes)
+	const tbl = 0x100
+	le.PutUint32(b[0x10:], tbl)
+	le.PutUint32(b[0x14:], 1)
+	const mapAddr = 0x181E8C000
+	const mapOff = 0x1000
+	le.PutUint64(b[tbl:], mapAddr)
+	le.PutUint64(b[tbl+8:], 0x1000)
+	le.PutUint64(b[tbl+16:], mapOff)
+	patchOff := uint64(mapOff + (macCodePatches[0].addr - mapAddr))
+	le.PutUint32(b[patchOff:], macCodePatches[0].expect[0])
+
+	cachePath := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	if err := os.WriteFile(cachePath, b, 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	// Patch a sealed (0555) cache twice: word is patched, mode stays 0555, no restore files.
+	for i := 0; i < 2; i++ {
+		if err := patchCache(dir); err != nil {
+			t.Fatalf("pass %d: patchCache: %v", i+1, err)
+		}
+	}
+	gotBytes, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := le.Uint32(gotBytes[patchOff:]); got != macCodePatches[0].words[0] {
+		t.Fatalf("patched word = %#08x, want %#08x", got, macCodePatches[0].words[0])
+	}
+	st, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o555 {
+		t.Fatalf("sealed mode = %#o, want 0555", st.Mode().Perm())
+	}
+	for _, rf := range []string{restoreFile, appsRestoreFile} {
+		if _, err := os.Stat(filepath.Join(dir, rf)); err == nil {
+			t.Fatalf("macOS cache unexpectedly wrote %s", rf)
+		}
+	}
+
+	// Defense in depth: even if a stray idroid-restore exists with macUUID, saveAppsRestore
+	// must neither panic nor write idroid-restore-apps.
+	if err := os.WriteFile(filepath.Join(dir, restoreFile), []byte("uuid "+macUUID+"\n181e8c00c 39556108\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAppsRestore(dir); err != nil {
+		t.Fatalf("saveAppsRestore: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, appsRestoreFile)); err == nil {
+		t.Fatal("saveAppsRestore wrote apps restore file for non-GPU-restorable macOS cache")
 	}
 }
