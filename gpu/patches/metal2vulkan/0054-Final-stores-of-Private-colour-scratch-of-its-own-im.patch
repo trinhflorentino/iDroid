@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C3=ACnh?= <trinhnt.tech@gmail.com>
+Date: Mon, 14 Dec 2026 20:45:11 +0700
+Subject: [PATCH] Final stores of Private colour scratch of its own image are
+ omitted as Memoryless ones are
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Core Animation's compositing passes attach, beside the stored BGRA8 drawable, RGBA16Float and
+R32Float colours it clears and stores DontCare (gpu/README's trace: #69/f115p/--+2#6a/f55p/--).
+They are Private, not Memoryless, so render_pass::discardable left them to ops(), which stores a
+DontCare colour to keep a resumed rendering's contents: 12 bytes a pixel written back each pass,
+about 15.8 MB at the M35's 780x1688 points, on a GPU whose backboardd spends 12 ms of each frame.
+
+A cleared DontCare colour now counts as scratch (render_pass::scratch) where it is Memoryless, or
+Private in an image the runtime placed for it, of its own or in a heap (TextureInner::own_image):
+not over a buffer, a surface's plane or an import, whose bytes something else reads. Metal leaves
+either undefined after the pass. The deferred path keeps its rule otherwise: the store is omitted
+only where the pass ends with no interruption; an interrupted pass stores and resumes as before.
+
+Upstream-Status: Pending
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Trình <trinhnt.tech@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       |  3 ++-
+ .../metal2vulkan-runtime/src/render_pass.rs   | 21 +++++++++++++++++--
+ .../src/tests/render_pass.rs                  | 14 ++++++++++++-
+ crates/metal2vulkan-runtime/src/texture.rs    |  8 +++++++
+ 4 files changed, 42 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 8fffa33a72419dafc3f1da14d303c4573d6ac81b..d8d689b5198514ad00d50d8c701a9a8dbbb20f42 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -9,7 +9,8 @@
+ //! ([`PrecisionNote::DeviceColorConversion`], [`RenderPassDescriptor::precision_notes`]).
+ //! An encoder can interrupt a rendering to record a copy or a memory barrier. Such a rendering
+ //! must store even `DontCare` attachments so a resume can load them. A colour pass with cleared
+-//! memoryless scratch can defer its first begin until the encoder ends or interrupts
++//! scratch (Memoryless, or Private in an image of its own) can defer its first begin until the
++//! encoder ends or interrupts
+ //! (`crate::render_pass`). Only the uninterrupted case discards that scratch. Unknown and
+ //! late store actions keep the conservative stores.
+ //!
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 573e0122fabe4c61151980342306e88a2934dd31..4787d6bfa1f36fd71bafb34b58ac345672ad6c08 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -54,6 +54,7 @@ use crate::device::{lock, Core};
+ use crate::error::Error;
+ use crate::pass::{LoadAction, Pass, RenderPassDescriptor, StoreAction, Target};
+ use crate::reaper::{Free, Job};
++use crate::texture::TextureObject;
+ use ash::vk;
+ use metal2vulkan::pipeline::IN_PLACE_COLORS;
+ use std::sync::{Arc, Mutex, Weak};
+@@ -730,7 +731,20 @@ impl Begun {
+     }
+ }
+ 
+-/// Only simple colour passes with a persistent output and cleared memoryless scratch.
++/// Whether a cleared colour of Metal's `DontCare` store, of `storage`, is scratch whose final
++/// store the pass may omit: Memoryless, or Private in an image the runtime placed for it
++/// (`own_image`), as Core Animation's compositing passes attach their `RGBA16Float` and `R32Float`
++/// scratch. Metal leaves either undefined after the pass. Never a texture another API, a buffer
++/// or the host reads the bytes of.
++pub(crate) fn scratch(storage: crate::StorageMode, own_image: bool) -> bool {
++    match storage {
++        crate::StorageMode::Memoryless => true,
++        crate::StorageMode::Private => own_image,
++        _ => false,
++    }
++}
++
++/// Only simple colour passes with a persistent output and cleared scratch ([`scratch`]).
+ /// Exclude visibility queries, late stores, internal copies, resolves and other planes. An
+ /// interrupted encoder must retain even the scratch contents until the resumed draws finish.
+ fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> u32 {
+@@ -761,7 +775,10 @@ fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> u32 {
+             StoreAction::Store => stored = true,
+             StoreAction::DontCare => {
+                 if matches!(a.load_action, LoadAction::Clear | LoadAction::DontCare)
+-                    && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless
++                    && scratch(
++                        t.texture.descriptor().storage_mode,
++                        TextureObject::object(&t.texture).own_image(),
++                    )
+                 {
+                     mask |= 1 << i;
+                 }
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index 367973b650ffcb0ebb63bdc4a0828b3934b8f851..e3ea6bb2254a419fc7de1a0a6b137996b7228367 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -10,7 +10,8 @@
+ //! - The begin again loads every attachment but a resolve's.
+ //! - The device keeps the last 64 objects: past them the least recently used goes.
+ 
+-use crate::render_pass::{Form, Kept, Shape, KEPT};
++use crate::render_pass::{scratch, Form, Kept, Shape, KEPT};
++use crate::StorageMode;
+ use ash::vk;
+ 
+ const A: vk::Format = vk::Format::B8G8R8A8_UNORM;
+@@ -124,6 +125,17 @@ fn optional_stores_only_change_the_selected_colour_descriptions() {
+     }
+ }
+ 
++#[test]
++fn private_scratch_of_its_own_image_discards_as_memoryless_does() {
++    assert!(scratch(StorageMode::Memoryless, false));
++    assert!(scratch(StorageMode::Private, true));
++    // Over a buffer, a surface's plane or an import: something else reads the bytes.
++    assert!(!scratch(StorageMode::Private, false));
++    for host in [StorageMode::Shared, StorageMode::Managed] {
++        assert!(!scratch(host, true));
++    }
++}
++
+ #[test]
+ fn the_begin_again_loads_everything() {
+     for inputs in [false, true] {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 6c4d5dbb275b5f82d57d1827e0ec686572032fc9..0d5b8c3f6e978e9f77c0a0b40e0ef5fb9e53c70b 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5838,6 +5838,14 @@ impl TextureInner {
+         }
+     }
+ 
++    /// Whether its image is one the runtime placed for it, of its own or in a heap: not over a
++    /// buffer, a surface's plane or an import, whose bytes something else reads.
++    pub(crate) fn own_image(&self) -> bool {
++        self.image_of().is_some_and(|image| {
++            image.imported.is_none() && matches!(image._under, None | Some(Under::Heap { .. }))
++        })
++    }
++
+     /// Its image's placement in its heap, where it was placed in one (`crate::alias`).
+     pub(crate) fn placement(&self) -> Option<&Arc<Placement>> {
+         self.place.as_ref()

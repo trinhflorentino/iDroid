@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C3=ACnh?= <trinhnt.tech@gmail.com>
+Date: Mon, 14 Dec 2026 20:45:11 +0700
+Subject: [PATCH] A deferred pass runs its first draw's pre-draw work before it
+ begins
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A colour pass whose first subpass records into a secondary (render_pass::discardable, cleared
+Memoryless scratch) began with the encoder marked inside the rendering, so the first draw's alias
+moves, shadow copies and feedback layout moves ended the not-yet-begun pass: the deferred
+secondary ran under a primary pass of STORE ops, and a second rendering resumed with LOAD of every
+attachment. That is the store and reload the deferral exists to avoid, and on a tiler (Mali-G68)
+a full write and read of each attachment.
+
+The encoder now stays outside the rendering until the first draw opens it, as inline passes do
+since the pass's begin waits for the first draw: interrupt() then records the pre-draw work on
+the primary directly, ahead of the primary's begin at execute_deferred, which marks the
+rendering open. ensure_pass_open() no longer begins a deferred pass (its primary begins at
+execute_deferred). Every barrier and copy is recorded as before, at the same point relative to
+the draws.
+
+Upstream-Status: Pending
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Trình <trinhnt.tech@gmail.com>
+---
+ .../src/render_encoder.rs                     | 26 +++++++++++--------
+ 1 file changed, 15 insertions(+), 11 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index ba561a26a0a620112d922c2630136c2fc39910fe..20c4233942f76e7323b88d0b16afd7545fccc721 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -871,10 +871,11 @@ pub struct RenderCommandEncoder {
+     /// The command buffer the pass records into, initially a secondary for optional stores.
+     command: vk::CommandBuffer,
+     deferred: Option<Deferred>,
+-    /// Whether `Pass::begin` (or a deferred secondary pass) has opened the Vulkan rendering.
+-    /// Kept false for inline passes until the first draw (or `end`), so pre-draw barriers,
+-    /// shadow copies, feedback layout moves and alias moves run before the first begin with no
+-    /// empty render-pass interruption.
++    /// Whether the encoder records inside the Vulkan rendering: `Pass::begin`'s, or a deferred
++    /// secondary's drawing subpass. Kept false until the first draw (or `end`), so pre-draw
++    /// barriers, shadow copies, feedback layout moves and alias moves run before the first begin
++    /// with no render-pass interruption; a deferred pass's primary begins only at
++    /// `execute_deferred`, so they run there on the primary too.
+     pass_open: bool,
+     /// The vertex function's argument tables, then the fragment function's, then a mesh state's
+     /// object function's and mesh function's ([`crate::render::OBJECT`], [`crate::render::MESH`]).
+@@ -1040,14 +1041,13 @@ impl CommandBuffer {
+                     positions: pass.positions.is_some(),
+                     ..Raster::default()
+                 };
+-                let pass_open = deferred.is_some();
+                 Ok(RenderCommandEncoder {
+                     command_buffer: self.clone(),
+                     core,
+                     building: Some(building),
+                     command,
+                     deferred,
+-                    pass_open,
++                    pass_open: false,
+                     tables: std::array::from_fn(|_| Tables::new()),
+                     pipeline: None,
+                     base: None,
+@@ -5611,6 +5611,7 @@ impl RenderCommandEncoder {
+             // SAFETY: same as begin. Keep subsequent recording valid. Commit will fail.
+             unsafe { self.pass.begin(device, primary, false) }
+         }
++        self.pass_open = true;
+         self.inputs_bound = false;
+         self.dirty = ALL;
+         self.topology = None;
+@@ -5618,13 +5619,16 @@ impl RenderCommandEncoder {
+         self.push_filled = false;
+     }
+ 
+-    /// Opens an inline rendering on demand before the first in-pass command or `end`.
++    /// Opens the rendering on demand before the first in-pass command or `end`: an inline
++    /// one's begin, or a deferred one's drawing subpass, whose secondary records from here.
+     fn ensure_pass_open(&mut self) {
+         if !self.pass_open {
+-            // SAFETY: the command buffer records outside any render pass and keeps each
+-            // attachment's texture until it retires; each attachment, and each stand-in, is in the
+-            // layout the pass names.
+-            unsafe { self.pass.begin(&self.core.device, self.command, false) };
++            if self.deferred.is_none() {
++                // SAFETY: the command buffer records outside any render pass and keeps each
++                // attachment's texture until it retires; each attachment, and each stand-in, is
++                // in the layout the pass names.
++                unsafe { self.pass.begin(&self.core.device, self.command, false) };
++            }
+             self.pass_open = true;
+         }
+     }

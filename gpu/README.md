@@ -321,10 +321,13 @@ passes with ≥ 1 colour attachment to avoid an Adreno FlexRender direct-mode vs
 split bug (which also affects `VK_KHR_dynamic_rendering_local_read`).
 
 An uninterrupted colour pass with a stored output can omit the final write-back of
-cleared `Memoryless` scratch colours whose Metal store is `DontCare`. In the render
+cleared scratch colours whose Metal store is `DontCare`: `Memoryless`, or `Private` in an
+image the runtime placed for it (not over a buffer, a surface's plane or an import), as Core
+Animation's `RGBA16Float` and `R32Float` compositing scratch is. In the render
 pass object path, the first drawing subpass can record into a secondary command buffer.
-This lets the primary choose compatible stores after the draws. A barrier or copy that
-interrupts rendering forces the original stores before the next load. The initial zero
+This lets the primary choose compatible stores after the draws. Barriers, alias moves and
+shadow copies the first draw needs are recorded before the primary begins. A barrier or copy
+that interrupts rendering after that forces the original stores before the next load. The initial zero
 clear, subpass ordering and load-to-read dependency stay in place. Late stores, queries,
 depth or stencil, additional planes, resolves, multisampling and layered rendering keep
 their stores. The dynamic rendering path is unchanged.
