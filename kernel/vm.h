@@ -67,6 +67,10 @@ uint64_t mapped_bytes();
 // used and returns it; 0 if none. align is a power of two >= kPage.
 uint64_t allocate(uint64_t len, uint64_t hint = kAllocHint, uint64_t align = kPage);
 
+// Finds a free, page-aligned range of len bytes in [kSharedRegionBase, kNestingStart) within
+// max_span of every address in [lo, hi), atomically marks it used and returns it; 0 if none.
+uint64_t allocate_near(uint64_t lo, uint64_t hi, uint64_t len, uint64_t max_span = 0x07800000ull);
+
 // Returns a range to PROT_NONE reservation and marks it free.
 void release(uint64_t addr, uint64_t len);
 

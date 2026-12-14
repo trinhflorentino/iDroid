@@ -17,9 +17,11 @@
 #include <cstring>
 #include <new>
 
+#include "jscvt_stub.h"
 #include "loader.h"
 #include "lock.h"
 #include "log.h"
+#include "memobj.h"
 #include "plain_forms.h"
 #include "vm.h"
 
@@ -330,48 +332,26 @@ constexpr uint32_t kJscvtRoutine[] = {
     0xD51B4422u, 0xD2A80001u, 0xD51B4201u, 0xD65F03C0u, 0x52800000u, 0x17FFFFDEu, 0xAA0003E1u,
     0x52800000u, 0xB5000081u, 0xD2A80001u, 0xD51B4201u, 0xD65F03C0u, 0xD51B421Fu, 0xD65F03C0u,
 };
-constexpr uint64_t kStubAreaLen = 0x10000;  // the routine, then a stub every kStubLen bytes
-constexpr uint64_t kStubLen = 64;
-constexpr uint64_t kStubFirst = 0x140;
+constexpr uint64_t kStubAreaLen = jscvt_detail::kStubAreaLen;
+constexpr uint64_t kStubLen = jscvt_detail::kStubLen;
+constexpr uint64_t kStubFirst = jscvt_detail::kStubFirst;
 static_assert(sizeof kJscvtRoutine <= kStubFirst);
-constexpr uint64_t kBranchReach = 0x07800000;  // 120 MiB, short of a B's 128
+constexpr uint64_t kBranchReach = jscvt_detail::kBranchReach;
 
 struct StubArea { uint64_t lo, next; };
 StubArea g_stub_areas[64];
 std::atomic<int> g_nstub_areas{0};
 std::atomic<int> g_stub_lock{0};
-bool g_stubs_given_up = false;
+jscvt_detail::StubSiteCache g_jscvt_sites;
+jscvt_detail::FailedRegions g_failed_stub_regions;
 
-bool encode_branch(uint64_t from, uint64_t to, uint32_t op, uint32_t* out) {
-  const int64_t delta = static_cast<int64_t>(to - from);
-  if ((delta & 3) || delta < -(int64_t{1} << 27) || delta >= (int64_t{1} << 27)) return false;
-  *out = op | (static_cast<uint32_t>(delta >> 2) & 0x03FFFFFFu);
-  return true;
-}
-
-uint64_t distance(uint64_t a, uint64_t b) { return a > b ? a - b : b - a; }
+using jscvt_detail::distance;
+using jscvt_detail::encode_branch;
 
 }  // namespace
 
 int jscvt_stub(uint64_t stub, uint64_t routine, uint64_t site, uint32_t insn, uint32_t out[16]) {
-  const unsigned d = insn & 31, n = (insn >> 5) & 31;
-  int k = 0;
-  out[k++] = 0xD102C3FFu;              // sub sp, sp, #176: past the red zone (128 bytes)
-  out[k++] = 0xA90007E0u;              // stp x0, x1, [sp]
-  out[k++] = 0xA9010FE2u;              // stp x2, x3, [sp, #16]
-  out[k++] = 0xF90013FEu;              // str x30, [sp, #32]
-  out[k++] = 0x9E660000u | (n << 5);   // fmov x0, dN
-  if (!encode_branch(stub + 4 * k, routine, 0x94000000u, &out[k])) return 0;  // bl routine
-  k++;
-  if (d < 4) out[k++] = 0xF90003E0u | (d << 10);   // str x0, [sp, #8 * d]: restored below
-  else if (d == 30) out[k++] = 0xF90013E0u;         // str x0, [sp, #32]
-  else if (d != 31) out[k++] = 0x2A0003E0u | d;     // mov wD, w0
-  out[k++] = 0xA94007E0u;              // ldp x0, x1, [sp]
-  out[k++] = 0xA9410FE2u;              // ldp x2, x3, [sp, #16]
-  out[k++] = 0xF94013FEu;              // ldr x30, [sp, #32]
-  out[k++] = 0x9102C3FFu;              // add sp, sp, #176 (neither touches NZCV)
-  if (!encode_branch(stub + 4 * k, site + 4, 0x14000000u, &out[k])) return 0;  // b site + 4
-  return k + 1;
+  return jscvt_detail::encode_stub(stub, routine, site, insn, out);
 }
 
 const uint32_t* jscvt_routine(size_t* n) {
@@ -381,7 +361,8 @@ const uint32_t* jscvt_routine(size_t* n) {
 
 void forget_stubs() {
   g_nstub_areas.store(0, std::memory_order_release);
-  g_stubs_given_up = false;
+  g_jscvt_sites.clear();
+  g_failed_stub_regions.clear();
   g_njit.store(0, std::memory_order_release);
 }
 
@@ -396,42 +377,60 @@ bool branches_to_stub(uint64_t pc, uint32_t insn) {
   return false;
 }
 
-// After the FJCVTZS at pc (in the cache) was emulated: puts a branch to a stub in its place.
-// Where there is no room, it stays and traps.
+// After the FJCVTZS at pc (in the shared cache or MAP_JIT) was emulated: puts a branch to a
+// stub in its place. MAP_JIT writes go through a shared alias so JSC's writable alias stays
+// coherent. Where there is no room, it stays and traps.
 void rewrite_jscvt(uint64_t pc, uint32_t insn) {
   const auto& cache = loader::g_cache;
-  if (!cache.base || pc < cache.base || pc - cache.base >= cache.size) return;
+  const bool in_cache = cache.base && pc >= cache.base && pc - cache.base < cache.size;
+  const bool jit = !in_cache && in_jit(pc);
+  if (!in_cache && !jit) return;
   while (g_stub_lock.exchange(1, std::memory_order_acquire)) sched_yield();
   struct Unlock { ~Unlock() { g_stub_lock.store(0, std::memory_order_release); } } unlock;
   if (*reinterpret_cast<const uint32_t*>(pc) != insn) return;
+  if (const uint64_t reused = g_jscvt_sites.find(pc, insn)) {
+    uint32_t branch;
+    if (encode_branch(pc, reused, 0x14000000u, &branch)) {
+      if (jit) {
+        if (write_shared_word(pc, insn, branch)) note_rewritten(pc, branch);
+      } else {
+        vm::write_code(pc, &branch, 4);
+      }
+      return;
+    }
+  }
   StubArea* area = nullptr;
   int n = g_nstub_areas.load(std::memory_order_relaxed);
   for (int i = 0; i < n && !area; ++i) {
     StubArea& a = g_stub_areas[i];
-    if (a.next + kStubLen <= a.lo + kStubAreaLen && distance(a.lo, pc) < kBranchReach)
+    if (a.next + kStubLen <= a.lo + kStubAreaLen && distance(a.next, pc) < kBranchReach)
       area = &a;
   }
   if (!area) {
-    if (g_stubs_given_up) return;
-    const uint64_t lo = n < 64 ? loader::alloc_code_near(pc, pc + 4, kStubAreaLen) : 0;
-    void* mem = lo && distance(lo, pc) < kBranchReach
-                    ? mmap(reinterpret_cast<void*>(lo), kStubAreaLen, PROT_READ | PROT_WRITE,
-                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)
-                    : MAP_FAILED;
+    if (n >= 64 || g_failed_stub_regions.contains(pc)) return;
+    const uint64_t lo = loader::alloc_code_near(pc, pc + 4, kStubAreaLen);
+    if (!lo || distance(lo, pc) >= kBranchReach) {
+      if (lo) vm::release(lo, kStubAreaLen);
+      g_failed_stub_regions.record(pc);
+      logf("ikernel: no room for FJCVTZS stubs near %#llx: it stays emulated", (unsigned long long)pc);
+      return;
+    }
+    void* mem = mmap(reinterpret_cast<void*>(lo), kStubAreaLen, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     if (mem == MAP_FAILED) {
-      // Not every trap again looks for room: the rest stay emulated.
-      g_stubs_given_up = true;
+      vm::release(lo, kStubAreaLen);
+      g_failed_stub_regions.record(pc);
       logf("ikernel: no room for FJCVTZS stubs near %#llx: it stays emulated", (unsigned long long)pc);
       return;
     }
     memcpy(mem, kJscvtRoutine, sizeof kJscvtRoutine);
     __builtin___clear_cache(static_cast<char*>(mem), static_cast<char*>(mem) + sizeof kJscvtRoutine);
     if (mprotect(mem, kStubAreaLen, PROT_READ | PROT_EXEC) != 0) {
-      mmap(mem, kStubAreaLen, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-      g_stubs_given_up = true;
+      vm::release(lo, kStubAreaLen);
+      g_failed_stub_regions.record(pc);
       return;
     }
-    vm::mark(lo, kStubAreaLen, true);
+    memobj::bump_maps_gen();
     g_stub_areas[n] = {lo, lo + kStubFirst};
     area = &g_stub_areas[n];
     g_nstub_areas.store(n + 1, std::memory_order_release);
@@ -443,7 +442,12 @@ void rewrite_jscvt(uint64_t pc, uint32_t insn) {
   // The stub first, then the branch to it.
   if (!vm::write_code(stub, words, 4 * k)) return;
   area->next += kStubLen;
-  vm::write_code(pc, &branch, 4);
+  g_jscvt_sites.put(pc, insn, stub);
+  if (jit) {
+    if (write_shared_word(pc, insn, branch)) note_rewritten(pc, branch);
+  } else {
+    vm::write_code(pc, &branch, 4);
+  }
 }
 
 // FEAT_SHA3 (EOR3, BCAX, RAX1, XAR): Apple Silicon arm64e binaries (such as macOS
@@ -584,7 +588,7 @@ bool emulate_insn(ucontext_t* uc, uint32_t insn);
 }  // namespace
 
 void note_jit(uint64_t addr, uint64_t len) {
-  if (!g_address_pac && !g_generic_pac && !g_rcpc) return;
+  if (!g_address_pac && !g_generic_pac && !g_rcpc && !g_jscvt) return;
   const int n = g_njit.load(std::memory_order_relaxed);
   for (int i = 0; i < n; ++i)
     if (addr < g_jit[i].hi && addr + len > g_jit[i].lo) {  // a range again: the larger

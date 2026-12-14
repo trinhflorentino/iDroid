@@ -321,6 +321,56 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
   return r;
 }
 
+uint64_t allocate_near(uint64_t lo, uint64_t hi, uint64_t len, uint64_t max_span) {
+  const uint64_t n = round_up(len) / kPage;
+  if (n == 0 || hi < lo) return 0;
+  const uint64_t byte_len = n * kPage;
+  Guard g;
+  // Search upward from hi within [kSharedRegionBase, kNestingStart) and lo + max_span.
+  uint64_t up_start = round_up(hi);
+  if (up_start < kSharedRegionBase) up_start = kSharedRegionBase;
+  uint64_t up_end = (lo <= UINT64_MAX - max_span) ? lo + max_span : kNestingStart;
+  if (up_end > kNestingStart) up_end = kNestingStart;
+  if (up_start + byte_len >= up_start && up_start + byte_len <= up_end) {
+    uint64_t p = (up_start - kGuestLo) / kPage;
+    const uint64_t to = (up_end - kGuestLo) / kPage;
+    while (p + n <= to) {
+      const uint64_t hit = first_used_in_range(p, n);
+      if (hit == UINT64_MAX) {
+        set_range(p, n, true);
+        return kGuestLo + p * kPage;
+      }
+      p = hit + 1;
+    }
+  }
+  // Search downward from lo within [kSharedRegionBase, kNestingStart) and hi - max_span.
+  uint64_t dn_end = hi > max_span ? hi - max_span : kSharedRegionBase;
+  if (dn_end < kSharedRegionBase) dn_end = kSharedRegionBase;
+  uint64_t dn_start = round_down(lo);
+  if (dn_start > kNestingStart) dn_start = kNestingStart;
+  if (dn_start >= byte_len && dn_start - byte_len >= dn_end) {
+    const uint64_t min_p = (dn_end - kGuestLo) / kPage;
+    uint64_t p = (dn_start - byte_len - kGuestLo) / kPage;
+    for (;;) {
+      const uint64_t hit = first_used_in_range(p, n);
+      if (hit == UINT64_MAX) {
+        set_range(p, n, true);
+        return kGuestLo + p * kPage;
+      }
+      // Step down so the candidate range ends at or below `hit`.
+      if (hit < n || hit - n < min_p) break;
+      const uint64_t next_p = hit - n;
+      if (next_p >= p) {
+        if (p == min_p) break;
+        --p;
+      } else {
+        p = next_p;
+      }
+    }
+  }
+  return 0;
+}
+
 void release(uint64_t addr, uint64_t len) {
   len = round_up(len);
   memobj::on_unmap(addr, len);
