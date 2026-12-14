@@ -1036,7 +1036,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
 // copy of the pages, and runs the test on them (their PAC instructions are emulated, slowly,
 // in this one program). Nothing of the firmware is in ikernel for it.
 uint64_t alloc_code_near(uint64_t lo, uint64_t hi, uint64_t len) {
-  return alloc_trampoline_near(lo, hi, len);
+  return vm::allocate_near(lo, hi, len);
 }
 
 bool restore_kept_code(uint64_t pc) {

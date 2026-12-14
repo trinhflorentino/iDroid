@@ -32,8 +32,13 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
+// Host tid of the thread ending this process (0 while running). Checked inline on every trap.
+inline std::atomic<int> g_ending{0};
+void stay_if_ending_slow();
 // Does not return on a thread of a process that another of its threads is ending.
-void stay_if_ending();
+inline void stay_if_ending() {
+  if (__builtin_expect(g_ending.load(std::memory_order_relaxed) != 0, 0)) stay_if_ending_slow();
+}
 
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);

@@ -25,7 +25,7 @@ int jscvt_stub(uint64_t stub, uint64_t routine, uint64_t site, uint32_t insn, ui
 const uint32_t* jscvt_routine(size_t* n);
 // The cache was mapped again (exec): the stubs and JIT memory went with the old mappings.
 void forget_stubs();
-// MAP_JIT memory at [addr, addr + len): its PAC instructions are rewritten as they trap.
+// MAP_JIT memory at [addr, addr + len): its PAC and FJCVTZS instructions are rewritten as they trap.
 void note_jit(uint64_t addr, uint64_t len);
 
 // Code outside the shared cache: an image whose header was mapped at `header` with the `len` bytes

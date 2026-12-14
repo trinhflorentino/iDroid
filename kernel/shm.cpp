@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -86,10 +87,42 @@ bool thread_alive(uint32_t tid) {
   return !(paren && paren[1] == ' ' && (paren[2] == 'Z' || paren[2] == 'X'));
 }
 
+// Cached host TID for shm::Lock::lock(): static Android Bionic's gettid() issues a raw
+// SYS_gettid syscall on every call, showing up as a hot kernel transition across IPC and
+// arena locks. A process-local fork epoch (bumped by pthread_atfork and reset_tid_after_fork)
+// keeps every forked child from ever recording its parent's TID in a shared lock word.
+std::atomic<uint32_t> g_fork_epoch{1};
+std::atomic<uint32_t> g_atfork_state{0};
+
+void on_fork_child() { g_fork_epoch.fetch_add(1, std::memory_order_relaxed); }
+
+void ensure_atfork() {
+  if (__builtin_expect(g_atfork_state.load(std::memory_order_acquire) == 2, 1)) return;
+  uint32_t expected = 0;
+  if (g_atfork_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+    (void)pthread_atfork(nullptr, nullptr, on_fork_child);
+    g_atfork_state.store(2, std::memory_order_release);
+  }
+}
+
+inline uint32_t current_tid() {
+  ensure_atfork();
+  thread_local uint32_t tl_tid = 0;
+  thread_local uint32_t tl_epoch = 0;
+  const uint32_t epoch = g_fork_epoch.load(std::memory_order_relaxed);
+  if (__builtin_expect(tl_epoch != epoch || tl_tid == 0, 0)) {
+    tl_tid = static_cast<uint32_t>(gettid());
+    tl_epoch = epoch;
+  }
+  return tl_tid;
+}
+
 }  // namespace
 
+void reset_tid_after_fork() { on_fork_child(); }
+
 void Lock::lock() {
-  uint32_t tid = static_cast<uint32_t>(gettid());
+  uint32_t tid = current_tid();
   bool waited = false, looked = false;
   while (true) {
     uint32_t v = s_.load(std::memory_order_relaxed);
@@ -162,6 +195,7 @@ bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, bool* i
 }
 
 void init() {
+  ensure_atfork();
   int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-shared", 1 /*MFD_CLOEXEC*/));
   if (fd < 0 || ftruncate(fd, static_cast<off_t>(kArenaSize)) != 0) fatal("shared arena: memfd");
   void* p = mmap(nullptr, kArenaSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
