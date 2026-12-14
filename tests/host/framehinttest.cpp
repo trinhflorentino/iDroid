@@ -273,6 +273,20 @@ void test_frame_threads_prioritized() {
         "the window thread is taken ahead of the other frame threads, host threads and workers");
 }
 
+void test_thread_kind_comm() {
+  check(FrameHint::thread_kind_of_comm("reims-vgpu.wind\n") == FrameHint::ThreadKind::kWindow,
+        "window thread maps to kWindow");
+  for (const char* name : {"m2v-submit", "m2v-complete", "gpu-service", "display-link",
+                           "rvg-queue-10001", "rvg-lane-10001", "rvg-control", "rvg-ring0-0",
+                           "reims-vgpu.rt-h"}) {
+    check(FrameHint::thread_kind_of_comm(name) == FrameHint::ThreadKind::kFrame, name);
+  }
+  check(FrameHint::thread_kind_of_comm("reims-vgpu.grap") == FrameHint::ThreadKind::kLibrary,
+        "compile pool stays kLibrary");
+  check(FrameHint::thread_kind_of_comm("mali-cmar-backe") == FrameHint::ThreadKind::kHost,
+        "other host threads stay kHost");
+}
+
 }  // namespace
 
 int main() {
@@ -285,6 +299,7 @@ int main() {
   test_growth_after_a_session();
   test_recreate_without_set_threads();
   test_frame_threads_prioritized();
+  test_thread_kind_comm();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;
