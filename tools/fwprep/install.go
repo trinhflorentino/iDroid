@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -15,8 +16,6 @@ import (
 	apfs "github.com/blacktop/go-apfs"
 	"github.com/blacktop/go-apfs/types"
 	"github.com/blacktop/go-plist"
-	"runtime"
-	"time"
 )
 
 // The IPSW and the members of it the app downloads, with their sizes unpacked: as in

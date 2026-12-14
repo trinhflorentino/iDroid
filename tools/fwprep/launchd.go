@@ -8,9 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"time"
 
 	"github.com/blacktop/go-plist"
-	"time"
 )
 
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
