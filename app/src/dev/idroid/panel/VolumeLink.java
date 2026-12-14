@@ -27,14 +27,20 @@ final class VolumeLink {
 
     private final String path;  // ikernel's socket, in this app's files directory
     private final Listener listener;
+    private final Runnable onConnected;  // optional initial host-to-guest sync after connect
     private final LinkedBlockingQueue<Float> outgoing = new LinkedBlockingQueue<>();
     private volatile boolean running = true;
     private volatile LocalSocket socket;
     private Thread thread;
 
     VolumeLink(String socketPath, Listener listener) {
+        this(socketPath, listener, null);
+    }
+
+    VolumeLink(String socketPath, Listener listener, Runnable onConnected) {
         this.path = socketPath;
         this.listener = listener;
+        this.onConnected = onConnected;
     }
 
     /** The phone's media volume, 0..1: iOS's own follows it. */
@@ -64,6 +70,7 @@ final class VolumeLink {
                 s.connect(new LocalSocketAddress(path, LocalSocketAddress.Namespace.FILESYSTEM));
                 socket = s;
                 outgoing.clear();  // a step of a link that went is not this link's
+                if (onConnected != null) onConnected.run();
                 Thread writer = new Thread(() -> write(s), "volume-link-out");
                 writer.start();
                 DataInputStream in = new DataInputStream(s.getInputStream());

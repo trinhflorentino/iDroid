@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.Random;
+
+public final class CameraYuvTest {
+    private static final Random random = new Random(42);
+    private static final int HEADER = 9;
+
+    private static ByteBuffer samples(int size) {
+        byte[] bytes = new byte[size];
+        random.nextBytes(bytes);
+        return ByteBuffer.allocateDirect(size).put(bytes).asReadOnlyBuffer();
+    }
+
+    // No padding after the last sample, even for an interleaved plane with a row stride.
+    private static ByteBuffer plane(ByteBuffer data, int offset, int w, int h, int row, int pixel) {
+        ByteBuffer view = data.duplicate();
+        view.position(offset);
+        view.limit(offset + (h - 1) * row + (w - 1) * pixel + 1);
+        return view;
+    }
+
+    // Walk the output in display order and find the source sample for each pixel.
+    private static void reference(byte[] expected, int at, int step, ByteBuffer src, int w, int h,
+                                  int row, int pixel, int rotation) {
+        boolean swap = rotation == 90 || rotation == 270;
+        for (int y = 0; y < (swap ? w : h); y++) {
+            for (int x = 0; x < (swap ? h : w); x++) {
+                int sx = swap ? y : x, sy = swap ? x : y;
+                if (rotation == 180 || rotation == 270) sx = w - 1 - sx;
+                if (rotation == 90 || rotation == 180) sy = h - 1 - sy;
+                expected[at] = src.get(src.position() + sy * row + sx * pixel);
+                at += step;
+            }
+        }
+    }
+
+    private static void check(CameraYuv converter, int w, int h, int rotation, int pad, int pixel, int order) {
+        int yRow = w + pad, uRow = w / 2 * pixel + pad, vRow = uRow + (order == 0 ? 3 : 0);
+        ByteBuffer y = plane(samples(5 + h * yRow), 5, w, h, yRow, 1);
+        // order 0: separate planes. +1: NV12. -1: NV21.
+        ByteBuffer chroma = samples(8 + h / 2 * uRow);
+        ByteBuffer u = plane(chroma, 4, w / 2, h / 2, uRow, pixel);
+        ByteBuffer v = plane(order == 0 ? samples(8 + h / 2 * vRow) : chroma,
+                4 + order, w / 2, h / 2, vRow, pixel);
+
+        byte[] actual = new byte[HEADER + w * h * 3 / 2 + 5];
+        random.nextBytes(actual);
+        byte[] expected = actual.clone();  // Includes the frame tag, timestamp and a guard at the end.
+        reference(expected, HEADER, 1, y, w, h, yRow, 1, rotation);
+        reference(expected, HEADER + w * h, 2, u, w / 2, h / 2, uRow, pixel, rotation);
+        reference(expected, HEADER + w * h + 1, 2, v, w / 2, h / 2, vRow, pixel, rotation);
+        converter.copy(actual, HEADER, y, yRow, 1, u, uRow, pixel, v, vRow, pixel);
+        if (!Arrays.equals(expected, actual))
+            throw new AssertionError(w + "x" + h + " rotation " + rotation + " pad " + pad
+                    + " stride " + pixel + " order " + order);
+    }
+
+    public static void main(String[] args) {
+        for (int rotation : new int[]{0, 90, 180, 270}) {
+            for (int[] size : new int[][]{{2, 2}, {18, 14}, {32, 32}, {34, 38}, {640, 480}}) {
+                int w = size[0], h = size[1];
+                CameraYuv converter = new CameraYuv(w, h, rotation);
+                for (int pad : new int[]{0, 7}) {
+                    for (int stride : new int[]{1, 2, 3}) check(converter, w, h, rotation, pad, stride, 0);
+                    check(converter, w, h, rotation, pad, 2, 1);
+                    check(converter, w, h, rotation, pad, 2, -1);
+                }
+            }
+        }
+        System.out.println("CameraYuv OK");
+    }
+}

@@ -518,7 +518,8 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
 			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
 			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
-				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)}}})
+				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
+				{"IOMFBNumLayers", framebufferLayers()}}})
 	}
 	if node := find(tree, "backlight"); node != nil && lcd(dt) {
 		node.children = append(node.children, backlightService(node, id))
@@ -544,6 +545,15 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 			{"OSKernelCPUType", vU32(0x0100000C)}, {"OSKernelCPUSubtype", vU32(2)},
 			{"IORegistryPlanes", vDict{{"IOService", vStr("IOService")}, {"IODeviceTree", vStr("IODeviceTree")}}}},
 		children: []*regNode{platform, tree}}
+}
+
+// framebufferLayers is what the framebuffer service says of its planes: one, which takes the
+// whole frame. The kernel shows one surface a swap (kernel/iokit.cpp, SwapEnd) and has no
+// second plane to put a layer on. Without it Core Animation gives a Metal layer that fills
+// much of the screen (MapKit's map) a plane of its own, layer 1 of the swap, under the rest
+// of the screen in layer 2, and the map, shown alone and stretched, covered the whole screen.
+func framebufferLayers() value {
+	return vDict{{"MaxNumLayers", vU32(1)}, {"FullFrameRequired", vBool(true)}}
 }
 
 // powerd matches this IOPMPowerSource. The kernel overlays one host reading per
@@ -759,18 +769,18 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "6\n"
+const registryVersion = "7\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
 // where an older fwprep installed them).
-const watchRegistryVersion = "3.1\n"
+const watchRegistryVersion = "3.2\n"
 
 // The same for macOS roots.
-const macRegistryVersion = "mac-1\n"
+const macRegistryVersion = "mac-4\n"
 
 // And of an iPad's tree.
-const padRegistryVersion = "1\n"
+const padRegistryVersion = "2\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
@@ -793,22 +803,26 @@ const (
 	registryTree  = "DeviceTree"
 )
 
-// refreshRegistry makes the root's registry again when an older fwprep made it: from the
-// kept device tree, from a downloaded tree, or by updating the battery service in place.
+// refreshRegistry makes the root's registry again when an older fwprep made it, or when
+// registry.bin is missing or corrupt (e.g. zero-filled after a host crash while its tiny
+// stamp survived): from the kept device tree, from a downloaded tree, or by updating the
+// battery service in place.
 func refreshRegistry(root, tree string) (bool, error) {
 	dir := filepath.Join(root, registryDir)
 	stamp, err := os.ReadFile(filepath.Join(dir, registryStamp))
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
 	}
+	_, regErr := readRegistry(filepath.Join(dir, registryFile))
+	regOK := regErr == nil
 	dt, _, keptErr := readDeviceTree(filepath.Join(dir, registryTree))
 	if keptErr == nil {
-		if string(stamp) == stampFor(dt) {
+		if regOK && string(stamp) == stampFor(dt) {
 			return false, nil
 		}
 		return true, writeRegistry(dir, dt, nil)
 	}
-	if err == nil && string(stamp) == registryVersion {
+	if regOK && err == nil && string(stamp) == registryVersion {
 		return false, nil
 	}
 	if tree != "" {
@@ -817,8 +831,11 @@ func refreshRegistry(root, tree string) (bool, error) {
 	if !os.IsNotExist(keptErr) {
 		return false, fmt.Errorf("read retained device tree: %w", keptErr)
 	}
+	if !regOK {
+		return false, fmt.Errorf("registry.bin is missing or invalid (%w) and no device tree is available", regErr)
+	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n", "4\n", "5\n":
+	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n":
 		return true, migrateRegistry(dir)
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)
@@ -865,19 +882,33 @@ func writeRegistryAndStamp(dir string, v value, stamp string) error {
 }
 
 func writeFileAtomic(path string, data []byte) error {
+	return writeFileAtomicMode(path, data, 0o644)
+}
+
+func writeFileAtomicMode(path string, data []byte, mode os.FileMode) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(mode); err != nil {
 		tmp.Close()
 		return err
 	}
 	_, writeErr := tmp.Write(data)
+	var syncErr error
+	if writeErr == nil {
+		// Flush data extents before rename so a sudden host crash or kernel panic
+		// cannot leave a renamed multi-MB file (launchd.plist, registry.bin) with
+		// zero-filled blocks while its small version stamp survives (#1200, #1026).
+		syncErr = tmp.Sync()
+	}
 	closeErr := tmp.Close()
 	if writeErr != nil {
 		return writeErr
+	}
+	if syncErr != nil {
+		return syncErr
 	}
 	if closeErr != nil {
 		return closeErr

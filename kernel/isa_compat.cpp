@@ -11,18 +11,23 @@
 #include <sys/mman.h>
 
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <new>
 
 #include "loader.h"
+#include "lock.h"
 #include "log.h"
+#include "plain_forms.h"
 #include "vm.h"
 
 namespace idroid::isa_compat {
 namespace {
 
-bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc;
+bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
+std::atomic<bool> g_cntpct{false};
 
 // JIT code (MAP_JIT memory: anonymous, mapped shared so that JavaScriptCore's writable alias
 // sees the same pages) on arm64e has the PAC instructions this host lacks at every call and
@@ -142,6 +147,63 @@ bool jscvt(mcontext_t& m, uint32_t insn) {
 // that EOR, and what still traps (a modifier in SP, corecrypto) gets the same. No key
 // protects anything here: the guest's other pointer authentication is gone too.
 uint64_t generic_code(uint64_t pointer, uint64_t modifier) { return pointer ^ modifier; }
+
+// PACGA Xd, Xn, Xm|SP.
+bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
+  if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
+  m.pc += 4;
+  return true;
+}
+
+// ---- traps replaced by plain instructions ----
+//
+// Each instruction the processor lacks costs a signal and its return, some microseconds, every
+// time. The shared cache has its plain forms already (tools/fwprep/cache.go); the programs, their
+// frameworks and the GPU's Metal bundle have not, and nearly every function of theirs returns with
+// one. So the first trap in a page of such an image rewrites the page: only the pages that run are
+// copied, and only what the Mach-O header calls instructions is looked at. PACGA and FJCVTZS have no
+// plain form and go on being done in software.
+plain_forms::CodeRanges g_ranges;
+Lock g_ranges_lock;
+
+plain_forms::Lacks lacks() {
+  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed)};
+}
+
+// The trap at pc: true when its page has been rewritten and the instruction is to run again.
+bool rewrite_page(uint64_t pc) {
+  static uint32_t words[vm::kPage / 4];  // (under the lock)
+  const auto l = lacks();
+  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  Hold hold(g_ranges_lock);
+  if (!g_ranges.contains(pc)) return false;
+  const uint64_t page = vm::round_down(pc), page_end = page + vm::kPage;
+  // Runs of sections are written each for itself: what lies between them may not even be mapped.
+  bool done = false;
+  for (int i = 0; i < g_ranges.count; ++i) {
+    const auto& r = g_ranges.ranges[i];
+    const uint64_t lo = r.lo > page ? r.lo : page;
+    const uint64_t hi = r.hi < page_end ? r.hi : page_end;
+    if (lo >= hi) continue;
+    const size_t count = (hi - lo) / 4;
+    memcpy(words, reinterpret_cast<const void*>(lo), count * 4);
+    bool changed = false;
+    for (size_t k = 0; k < count; ++k)
+      if (const uint32_t p = plain_forms::plain_form(words[k], l)) words[k] = p, changed = true;
+    if (!changed) continue;
+    if (!vm::write_code(lo, words, count * 4)) continue;
+    if (pc >= lo && pc < hi) done = true;
+  }
+  return done;
+}
+
+// The trap at pc was taken before another thread rewrote its page: the word is plain by now.
+bool rewritten_meanwhile(uint64_t pc) {
+  const auto l = lacks();
+  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  Hold hold(g_ranges_lock);
+  return g_ranges.contains(pc) && plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc));
+}
 
 // The cache already contains unsigned addresses and ikernel disables guest
 // address-authentication keys on hosts that implement them. The shared cache's
@@ -384,6 +446,42 @@ void rewrite_jscvt(uint64_t pc, uint32_t insn) {
   vm::write_code(pc, &branch, 4);
 }
 
+// FEAT_SHA3 (EOR3, BCAX, RAX1, XAR): Apple Silicon arm64e binaries (such as macOS
+// Installer Progress and SecurityAgent) emit these without a runtime capability check,
+// trapping with SIGILL on ARMv8.2-A CPUs like Cortex-A76/A55.
+bool sha3(mcontext_t& m, uint32_t insn) {
+  auto* fp = fp_context(m);
+  if (!fp) return false;
+  const unsigned rd = insn & 31;
+  const unsigned rn = (insn >> 5) & 31;
+  const unsigned rm = (insn >> 16) & 31;
+  if ((insn & 0xffe08000u) == 0xce000000u) {  // EOR3 Vd.16B, Vn.16B, Vm.16B, Va.16B
+    const unsigned ra = (insn >> 10) & 31;
+    fp->vregs[rd] = fp->vregs[rn] ^ fp->vregs[rm] ^ fp->vregs[ra];
+  } else if ((insn & 0xffe08000u) == 0xce200000u) {  // BCAX Vd.16B, Vn.16B, Vm.16B, Va.16B
+    const unsigned ra = (insn >> 10) & 31;
+    fp->vregs[rd] = fp->vregs[rn] ^ (fp->vregs[rm] & ~fp->vregs[ra]);
+  } else if ((insn & 0xffe0fc00u) == 0xce608c00u) {  // RAX1 Vd.2D, Vn.2D, Vm.2D
+    uint64_t n[2], b[2], d[2];
+    memcpy(n, &fp->vregs[rn], sizeof n);
+    memcpy(b, &fp->vregs[rm], sizeof b);
+    d[0] = n[0] ^ std::rotl(b[0], 1);
+    d[1] = n[1] ^ std::rotl(b[1], 1);
+    memcpy(&fp->vregs[rd], d, sizeof d);
+  } else if ((insn & 0xffe00000u) == 0xce800000u) {  // XAR Vd.2D, Vn.2D, Vm.2D, #imm6
+    const int imm6 = static_cast<int>((insn >> 10) & 63u);
+    uint64_t n[2], b[2], d[2];
+    memcpy(n, &fp->vregs[rn], sizeof n);
+    memcpy(b, &fp->vregs[rm], sizeof b);
+    d[0] = std::rotr(n[0] ^ b[0], imm6);
+    d[1] = std::rotr(n[1] ^ b[1], imm6);
+    memcpy(&fp->vregs[rd], d, sizeof d);
+  } else {
+    return false;
+  }
+  m.pc += 4;
+  return true;
+}
 }  // namespace
 
 void init() {
@@ -393,9 +491,11 @@ void init() {
   g_address_pac = !(hwcap & HWCAP_PACA);
   g_generic_pac = !(hwcap & HWCAP_PACG);
   g_rcpc = !(hwcap & HWCAP_LRCPC);
-  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc)
-    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s", g_jscvt ? " JSCVT" : "",
-         g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "", g_rcpc ? " RCpc" : "");
+  g_sha3 = !(hwcap & HWCAP_SHA3);
+  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3)
+    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
+         g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "",
+         g_rcpc ? " RCpc" : "", g_sha3 ? " SHA3" : "");
 }
 
 // The host lets a guest read these counters only where its kernel enables them at EL0 (CNTKCTL_EL1),
@@ -418,33 +518,9 @@ static uint64_t host_frequency() {
 // What emulate() does with it, the plain form does too, but for a fault: a branch to an
 // address that is not the guest's faults at the target, not at the branch.
 static uint32_t plain_form(uint32_t insn) {
-  if (g_address_pac) {
-    if (insn == 0xd65f0bffu || insn == 0xd65f0fffu) return 0xd65f03c0u;  // RETAA/RETAB: RET
-    const uint32_t branch = insn & 0xffdff800u;
-    if ((branch == 0xd71f0800u || (branch == 0xd61f0800u && (insn & 31) == 31)) &&
-        ((insn >> 5) & 31) != 31)
-      return 0xd61f0000u | (insn & (1u << 21)) | (insn & (31u << 5));  // BR/BLR Xn
-    const uint32_t op = insn & 0xffffe000u;
-    const uint32_t unary = insn & 0xffffffe0u;
-    if (op == 0xdac10000u || (op == 0xdac12000u && ((insn >> 5) & 31) == 31) ||
-        unary == 0xdac143e0u || unary == 0xdac147e0u)
-      return 0xd503201fu;  // PAC/AUT and XPAC: NOP
-    if ((insn & 0xff200400u) == 0xf8200400u) {  // LDRAA/LDRAB: LDR
-      const uint32_t rn = (insn >> 5) & 31, rt = insn & 31;
-      const int off = (static_cast<int>((insn >> 12) & 0x1ff) - static_cast<int>((insn >> 13) & 0x200)) * 8;
-      if (insn & (1u << 11)) {  // pre-index, written back
-        if (rn == rt || off < -256 || off > 255) return 0;
-        return 0xf8400c00u | (static_cast<uint32_t>(off) & 0x1ff) << 12 | rn << 5 | rt;
-      }
-      if (off >= 0) return 0xf9400000u | static_cast<uint32_t>(off / 8) << 10 | rn << 5 | rt;
-      if (off >= -256) return 0xf8400000u | (static_cast<uint32_t>(off) & 0x1ff) << 12 | rn << 5 | rt;
-      return 0;
-    }
-  }
+  if (const uint32_t p = plain_forms::plain_form(insn, {g_address_pac, g_rcpc, false})) return p;
   if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u && ((insn >> 16) & 31) != 31)
     return 0xca000000u | (insn & 0x001f03ffu);  // PACGA Xd, Xn, Xm: EOR Xd, Xn, Xm
-  if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
-    return 0x08dffc00u | (insn & 0xc00003ffu);  // LDAPR: LDAR
   return 0;
 }
 
@@ -459,7 +535,9 @@ uint64_t rewrite(uint64_t addr, uint64_t len) {
   const uint32_t ncmds = word(16);
   const uint64_t end = 32 + static_cast<uint64_t>(word(20));
   if (end > len) return 0;
-  // Twice over the load commands: an encrypted image's code is not its instructions.
+  static constexpr char kCoreCrypto[] = "/usr/lib/system/libcorecrypto.dylib";
+  // Twice over the load commands: an encrypted image's code is not its instructions, and
+  // corecrypto's FIPS self-test hashes __TEXT.
   for (int pass = 0; pass < 2; ++pass) {
     uint64_t hits = 0;
     for (uint64_t at = 32, k = 0; k < ncmds && at + 8 <= end; ++k) {
@@ -467,6 +545,12 @@ uint64_t rewrite(uint64_t addr, uint64_t len) {
       if (size < 8 || at + size > end) break;
       if (pass == 0 && cmd == 0x2c /* LC_ENCRYPTION_INFO_64 */ && size >= 20 && word(at + 16) != 0)
         return 0;
+      if (pass == 0 && cmd == 0xd /* LC_ID_DYLIB */ && size >= 24) {
+        const uint32_t name_off = word(at + 8);
+        if (name_off >= 24 && name_off + sizeof(kCoreCrypto) <= size &&
+            memcmp(image + at + name_off, kCoreCrypto, sizeof(kCoreCrypto)) == 0)
+          return 0;
+      }
       if (pass == 1 && cmd == 0x19 /* LC_SEGMENT_64 */ && size >= 72) {
         const uint32_t nsects = word(at + 64);
         for (uint64_t s = at + 72, n = 0; n < nsects && s + 80 <= at + size; ++n, s += 80) {
@@ -493,8 +577,6 @@ uint64_t rewrite(uint64_t addr, uint64_t len) {
   return 0;
 }
 
-static uint32_t plain_form(uint32_t insn);
-
 namespace {
 
 bool emulate_insn(ucontext_t* uc, uint32_t insn);
@@ -515,6 +597,30 @@ void note_jit(uint64_t addr, uint64_t len) {
   g_njit.store(n + 1, std::memory_order_release);
 }
 
+void note_image(uint64_t header, uint64_t len) {
+  Hold hold(g_ranges_lock);
+  g_ranges.forget(header, header + len);
+  plain_forms::each_code_section(header, len, [](uint64_t lo, uint64_t hi) { g_ranges.add(lo, hi); });
+}
+
+void note_copy(uint64_t src, uint64_t dst, uint64_t len) {
+  Hold hold(g_ranges_lock);
+  g_ranges.copy(src, dst, len);
+}
+
+void forget(uint64_t addr, uint64_t len) {
+  Hold hold(g_ranges_lock);
+  g_ranges.forget(addr, addr + len);
+}
+
+void reset_after_fork() { new (&g_ranges_lock) Lock(); }  // (the lock may be another thread's, not here)
+
+void forget_all() {
+  reset_after_fork();
+  g_ranges.count = 0;
+  forget_stubs();
+}
+
 bool emulate(ucontext_t* uc) {
   const uint64_t pc = uc->uc_mcontext.pc;
   uint32_t insn;
@@ -531,6 +637,10 @@ bool emulate_insn(ucontext_t* uc, uint32_t insn) {
   auto& m = uc->uc_mcontext;
   // Before the feature flags: a host that has all of JSCVT, PAuth and RCpc still traps these.
   const uint32_t op = insn & 0xffffffe0u;
+  if (op == 0xd53be020u) {  // mrs xN, CNTPCT_EL0
+    g_cntpct.store(true, std::memory_order_relaxed);
+    if (rewrite_page(m.pc)) return true;
+  }
   if (op == 0xd53be000u ||  // mrs xN, CNTFRQ_EL0
       op == 0xd53be020u ||  // mrs xN, CNTPCT_EL0
       op == 0xd53be040u) {  // mrs xN, CNTVCT_EL0
@@ -539,7 +649,12 @@ bool emulate_insn(ucontext_t* uc, uint32_t insn) {
     m.pc += 4;
     return true;
   }
-  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc) return false;
+  // PACGA where fwprep found the host's cores to disagree on it: UDF #(1<<15 | m<<10 | n<<5 | d), in
+  // the shared cache alone (tools/fwprep/cache.go: Options.SoftPacga).
+  if ((insn & 0xffff8000u) == 0x8000u && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint)
+    return generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
+  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
+  if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u) {
     const uint64_t pc = m.pc;
     if (!jscvt(m, insn)) return false;
@@ -547,17 +662,14 @@ bool emulate_insn(ucontext_t* uc, uint32_t insn) {
     return true;
   }
   if (g_jscvt && branches_to_stub(m.pc, insn)) return true;  // run it again: the stub's turn
-  if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u) {
-    const unsigned rd = insn & 31;
-    const unsigned rn = (insn >> 5) & 31;
-    const unsigned rm = (insn >> 16) & 31;
-    if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
-    m.pc += 4;
-    return true;
-  }
+  if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
+    return sha3(m, insn);
+  if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u)
+    return generic_pac(m, (insn >> 16) & 31, (insn >> 5) & 31, insn & 31);
   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
     return ldapr(m, insn);
-  return g_address_pac && address_pac(m, insn);
+  if (g_address_pac && address_pac(m, insn)) return true;
+  return rewritten_meanwhile(m.pc);
 }
 
 }  // namespace

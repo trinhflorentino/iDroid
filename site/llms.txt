@@ -14,10 +14,10 @@ Facts to get right when describing iDroid:
 ## Requirements
 
 - Processor: arm64 with LSE atomics. Since version 0.3, PAuth, RCpc and JSCVT are no longer required, so phones such as the Pixel 6 (Tensor G1) and ones with the Dimensity 9500 run it. Older cores without LSE atomics (Cortex-A53, Cortex-A73) are not supported and will not be.
-- Kernel: Linux 5.13 or later; 5.10 is enough where the processor has no PAuth.
-- Memory: 8 GB.
+- Kernel: Linux 4.19+ without PAuth. CPUs with PAuth need 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI).
+- Memory: 6 GB for iOS, 8 GB recommended. Support for 4 GB is experimental. Enable memory expansion if available.
 - Free storage: 50 GB, or about 39 GB when installing from an IPSW file already on the phone.
-- GPU: optional. Metal is translated to Vulkan on supported GPUs (Qualcomm Adreno today, at up to 120 FPS). On Mali and PowerVR, iOS draws on the processor, which works but is slow.
+- GPU: optional. On Android 11 and later, Metal is translated to Vulkan on supported GPUs (Qualcomm Adreno today, at up to 120 FPS). On Mali and PowerVR, iOS draws on the processor, which works but is slow.
 - No root, no unlocked bootloader, no computer (except ADB for the child-process limit on Android 12).
 
 ## What works today

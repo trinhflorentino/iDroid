@@ -11,8 +11,20 @@
 namespace idroid::kevent {
 
 trap::Sys kqueue_create();
+// Register the process's NECP notification source on the existing epoll thread.
+bool watch_network(int fd);
+// A new stream socket: its read and write filters stay quiet until socket_ready (a connect,
+// connectx or listen through any descriptor for it) or socket_connecting. Argument
+// validation failures before connect leave it waiting. A child starts with none.
+void socket_waiting(int fd);
+void socket_duplicated(int from, int to);
+void socket_ready(int fd);
+// fd was closed or replaced behind the guest's back (posix_spawn file actions): another
+// file now, armed as any other.
+void socket_gone(int fd);
 void socket_connecting(int fd);
-void fd_closed(int fd);
+// Before close or replacement: leave fd intact if moving an internal watch fails.
+int fd_closed(int fd);
 // The host file behind fd was replaced (dup3) while its knotes stay: registers the new one.
 void fd_replaced(int fd);
 trap::Sys workloop_ctl(const uint64_t* a);  // kqueue_workloop_ctl
@@ -35,6 +47,9 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
 int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
                      uint64_t data_buf, uint64_t data_size, uint64_t* data_left, bool returning,
                      uint32_t thread);
+// Updates a workloop's tracked servicer/owner port when the serving thread's Mach port
+// name changes (for example after the guest drops its TSD send right and calls thread_self).
+void workloop_rebind_thread(uint64_t id, uint32_t old_thread, uint32_t new_thread);
 
 // Applies changes to the workqueue kqueue only.
 void workq_apply(uint64_t changes, int nchanges);

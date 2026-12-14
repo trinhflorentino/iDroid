@@ -46,6 +46,17 @@ vertex Vertex whole_vertex(uint id [[vertex_id]]) {
   return out;
 }
 
+// metalsurf's turned framebuffer. The draw names each texel in render coordinates. The next
+// pass records the red and green it reads and the dimensions its shader sees in blue and alpha.
+fragment float4 surface_coords(Vertex in [[stage_in]]) {
+  return float4(float2(uint2(in.position.xy)) / 255.0, 0, 1);
+}
+
+fragment float4 surface_capture(Vertex in [[stage_in]], texture2d<float, access::read> frame [[texture(0)]]) {
+  uint2 size = uint2(frame.get_width(), frame.get_height());
+  return float4(frame.read(min(uint2(in.position.xy), size - 1)).rg, float2(size) / 255.0);
+}
+
 fragment float4 fetch_fragment(Vertex in [[stage_in]], float4 was [[color(0)]]) {
   return float4(was.r + 0.25, was.g, was.b, 1.0);
 }

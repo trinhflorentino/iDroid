@@ -12,14 +12,19 @@
 // run as the app's user carries the packets: `relay` is its command line, to which the number
 // of the inherited socket is appended.
 #pragma once
+#include <android/data_space.h>
 #include <android/hardware_buffer.h>
 #include <android/native_window.h>
 #include <media/NdkImageReader.h>
 #include <reims_vgpu.h>
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <poll.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -31,6 +36,8 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "display_link.h"
 
@@ -41,6 +48,8 @@ class DisplayOut {
 
   bool start(uint32_t width, uint32_t height, const std::string& relay) {
     width_ = width, height_ = height, relay_ = relay;
+    const char* drv = getenv("IDROID_VULKAN_DRIVER_NAME");
+    panvk_ = drv && strcmp(drv, "libvulkan_panfrost.so") == 0;
     reader_ = make_reader(&window_);
     if (!reader_) return false;
     std::thread([this] { link_loop(); }).detach();
@@ -67,9 +76,17 @@ class DisplayOut {
   // 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images
   // in flight at once (app/jni/display.c caches up to kBuffers = 16).
   static constexpr int32_t kImages = 8;
+  // One ID scheme per link. Android 11 has no AHardwareBuffer_getId.
+  using GetId = int (*)(const AHardwareBuffer*, uint64_t*);
+  const GetId get_id_ = reinterpret_cast<GetId>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_getId"));
 
   AImageReader* make_reader(ANativeWindow** window) {
-    const uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+    // On ARM Mali with PanVK over mali_kbase, COMPOSER_OVERLAY selects vendor AFBC/tiled
+    // layouts that SurfaceFlinger shows black; linear uncompressed buffers stay zero-copy.
+    const uint64_t usage = panvk_
+        ? (AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+           AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
+        : (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
     AImageReader* reader = nullptr;
     media_status_t result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
                                                       AIMAGE_FORMAT_RGBA_8888, usage, kImages, &reader);
@@ -80,12 +97,18 @@ class DisplayOut {
     AImageReader_ImageListener listener = {this, [](void* ctx, AImageReader* source) {
                                              static_cast<DisplayOut*>(ctx)->image_available(source);
                                            }};
+    AImageReader_BufferRemovedListener removed = {
+        this, [](void* ctx, AImageReader* source, AHardwareBuffer* buffer) {
+          static_cast<DisplayOut*>(ctx)->buffer_removed(source, buffer);
+        }};
     if (AImageReader_getWindow(reader, window) != AMEDIA_OK || !*window ||
-        AImageReader_setImageListener(reader, &listener) != AMEDIA_OK) {
+        AImageReader_setImageListener(reader, &listener) != AMEDIA_OK ||
+        (!get_id_ && AImageReader_setBufferRemovedListener(reader, &removed) != AMEDIA_OK)) {
       say_("the display: cannot set up the image reader");
       AImageReader_delete(reader);
       return nullptr;
     }
+    ANativeWindow_setBuffersDataSpace(*window, ADATASPACE_SRGB);
     return reader;
   }
 
@@ -101,6 +124,7 @@ class DisplayOut {
     }
     const bool replaced = rvg_android_replace_native_window(next_window);
     AImageReader* discard = next;
+    std::vector<AHardwareBuffer*> drop;
     {
       std::lock_guard<std::mutex> hold(lock_);
       next_reader_ = nullptr;
@@ -110,13 +134,63 @@ class DisplayOut {
         held_.clear();  // AImageReader_delete also deletes each acquired image.
         retired_ = false;
       }
+      drop = take_fallback_buffers_locked(discard);
     }
+    if (!get_id_) AImageReader_setBufferRemovedListener(discard, nullptr);
+    release_buffers(drop);
     AImageReader_delete(discard);
     return replaced;
   }
 
   static double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
+  static void release_buffers(const std::vector<AHardwareBuffer*>& buffers) {
+    for (AHardwareBuffer* b : buffers) AHardwareBuffer_release(b);
+  }
+
+  std::vector<AHardwareBuffer*> take_fallback_buffers_locked(AImageReader* source) {
+    std::vector<AHardwareBuffer*> drop;
+    for (auto it = fallback_ids_.begin(); it != fallback_ids_.end();) {
+      if (!source || it->first.first == source) {
+        sent_.erase(it->second);
+        drop.push_back(it->first.second);
+        it = fallback_ids_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    return drop;
+  }
+
+  void buffer_removed(AImageReader* source, AHardwareBuffer* buffer) {
+    AHardwareBuffer* release = nullptr;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      auto it = fallback_ids_.find({source, buffer});
+      if (it != fallback_ids_.end()) {
+        sent_.erase(it->second);
+        release = it->first.second;
+        fallback_ids_.erase(it);
+      }
+    }
+    if (release) AHardwareBuffer_release(release);
+  }
+
+  // Without platform IDs, retain each live buffer until its reader removes it or
+  // the link ends. A recycled address must never reuse an ID the app may have cached.
+  uint64_t buffer_id_locked(AImageReader* source, AHardwareBuffer* buffer) {
+    uint64_t id = 0;
+    if (get_id_) return get_id_(buffer, &id) == 0 ? id : 0;
+    const auto key = std::make_pair(source, buffer);
+    auto it = fallback_ids_.find(key);
+    if (it != fallback_ids_.end()) return it->second;
+    AHardwareBuffer_acquire(buffer);
+    id = next_fallback_id_++;
+    if (next_fallback_id_ == 0) next_fallback_id_ = 1;
+    fallback_ids_.emplace(key, id);
+    return id;
   }
 
   // The reader's thread: a frame the library presented.
@@ -137,14 +211,38 @@ class DisplayOut {
       if (++failures_ <= 5) say_("the display: no image of a presented frame (%d)", r);
       return;
     }
+    // PanVK's acquire fence is not always signalled cleanly across MediaTek SurfaceFlinger;
+    // wait here and publish without a fence only once the fence has signalled.
+    if (panvk_ && fence >= 0) {
+      pollfd p = {fence, POLLIN, 0};
+      int waited;
+      do {
+        p.revents = 0;
+        waited = poll(&p, 1, 200);
+      } while (waited < 0 && errno == EINTR);
+      if (waited <= 0 || !(p.revents & POLLIN)) {
+        if (++failures_ <= 5) say_("the display: PanVK acquire fence did not signal (%d)", waited);
+        AImage_deleteAsync(image, fence);
+        ++dropped_;
+        return;
+      }
+      close(fence);
+      fence = -1;
+    }
     AHardwareBuffer* buffer = nullptr;
     if (link_ < 0 || !showing_ || AImage_getHardwareBuffer(image, &buffer) != AMEDIA_OK || !buffer) {
       AImage_deleteAsync(image, fence);
       ++dropped_;
       return;
     }
-    uint64_t id = 0;
-    AHardwareBuffer_getId(buffer, &id);
+    const uint64_t id = buffer_id_locked(source, buffer);
+    if (!id) {
+      // A transient platform error must not mix native and generated IDs.
+      if (++failures_ <= 5) say_("the display: cannot get a buffer ID");
+      AImage_deleteAsync(image, fence);
+      ++dropped_;
+      return;
+    }
     bool ok = true;
     if (!sent_.count(id)) {
       AHardwareBuffer_Desc d = {};
@@ -198,6 +296,7 @@ class DisplayOut {
 
   // The relay, for as long as it lives, again and again: the app may come and go.
   void link_loop() {
+    pthread_setname_np(pthread_self(), "display-link");
     for (;;) {
       int sv[2];
       if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
@@ -279,6 +378,7 @@ class DisplayOut {
       }
       // Wake any producer send before taking its lock and closing the link.
       shutdown(sv[0], SHUT_RDWR);
+      std::vector<AHardwareBuffer*> drop;
       bool retired;
       {
         std::lock_guard<std::mutex> hold(lock_);
@@ -287,10 +387,12 @@ class DisplayOut {
         showing_ = false;
         release_fences_ = false;
         sent_.clear();
+        drop = take_fallback_buffers_locked(nullptr);
         // Keep unresolved images acquired while this producer still owns the queue.
         retired = retired_ = !held_.empty();
         image_released_.notify_one();
       }
+      release_buffers(drop);
       close(sv[0]);
       int status = 0;
       pid_t ended;
@@ -318,6 +420,7 @@ class DisplayOut {
   void (*say_)(const char* fmt, ...);
   uint32_t width_ = 0, height_ = 0;
   std::string relay_;
+  bool panvk_ = false;
   ANativeWindow* window_ = nullptr;  // initial window, for graphics device creation only
 
   std::mutex lock_;  // all below
@@ -329,6 +432,8 @@ class DisplayOut {
   bool release_fences_ = false;
   bool retired_ = false;
   std::set<uint64_t> sent_;          // the buffers this link's app knows
+  std::map<std::pair<AImageReader*, AHardwareBuffer*>, uint64_t> fallback_ids_;
+  uint64_t next_fallback_id_ = 1;
   std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence
   uint32_t seq_ = 0;
   double since_ = 0;

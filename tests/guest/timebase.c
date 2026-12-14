@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <mach/mach_time.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/event.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+
+static volatile sig_atomic_t alarm_fired;
+static void on_alarm(int sig) { alarm_fired = sig; }
 
 static int64_t wall_us(void) {
   struct timeval tv;
@@ -46,6 +50,30 @@ int main(void) {
     puts("continuous timer missed its delivery window");
     return 1;
   }
+
+  // Tight Mach time polling without intervening syscalls must still deliver pending signals.
+  if (signal(SIGALRM, on_alarm) == SIG_ERR) return 1;
+  struct itimerval once = {.it_value = {.tv_sec = 0, .tv_usec = 30000}};
+  alarm_fired = 0;
+  uint64_t poll_start = mach_absolute_time();
+  if (setitimer(ITIMER_REAL, &once, NULL) != 0) return 1;
+  while (!alarm_fired) {
+    if (mach_absolute_time() - poll_start > hz * 2) {
+      puts("SIGALRM deferred during mach_absolute_time poll");
+      return 1;
+    }
+  }
+  alarm_fired = 0;
+  poll_start = mach_continuous_time();
+  if (setitimer(ITIMER_REAL, &once, NULL) != 0) return 1;
+  while (!alarm_fired) {
+    if (mach_continuous_time() - poll_start > hz * 2) {
+      puts("SIGALRM deferred during mach_continuous_time poll");
+      return 1;
+    }
+  }
+  signal(SIGALRM, SIG_DFL);
+
   puts("done");
   return 0;
 }

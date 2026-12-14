@@ -8,6 +8,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <mach/mach.h>
 #include <spawn.h>
@@ -95,6 +96,14 @@ int main(int argc, char** argv) {
   kr2 = IOConnectCallMethod(conn, 11, in, 2, wrapped, wlen, NULL, NULL, back, &blen);
   printf("unwrap as another class: %s\n", kr2 ? "refused" : "accepted");
   bad += kr2 == 0;
+
+  // Settings queries this MobileKeyBag API to see whether a passcode is set.
+  void* mkb = dlopen("/System/Library/PrivateFrameworks/MobileKeyBag.framework/MobileKeyBag", RTLD_LAZY);
+  int (*get_device_lock_state)(CFDictionaryRef) = mkb ? dlsym(mkb, "MKBGetDeviceLockState") : NULL;
+  int lock_state = get_device_lock_state ? get_device_lock_state(NULL) : -1;
+  printf("device lock state: %d\n", lock_state);
+  bad += lock_state != 3;  // passcode disabled
+  if (mkb) dlclose(mkb);
 
   // Uncontainerized process: sandbox_container_path_for_pid fails with ENOTSUP (matching
   // XNU) and _sandbox_in_a_container() is 0; a containerized child reports its container path.

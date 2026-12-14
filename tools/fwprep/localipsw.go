@@ -70,6 +70,40 @@ func (a *localIPSW) section(name string) (io.ReaderAt, int64, error) {
 	}
 	return io.NewSectionReader(a.source, off, n), n, nil
 }
+func (a *localIPSW) isStored(name string) bool {
+	f := a.members[name]
+	return f != nil && f.Method == zip.Store
+}
+func (a *localIPSW) extractFile(name, dst string) error {
+	f := a.members[name]
+	if f == nil {
+		return fmt.Errorf("missing member: %s", name)
+	}
+	r, err := f.Open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(r, int64(f.UncompressedSize64)+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		os.Remove(dst)
+		return copyErr
+	}
+	if closeErr != nil {
+		os.Remove(dst)
+		return closeErr
+	}
+	if uint64(n) != f.UncompressedSize64 {
+		os.Remove(dst)
+		return fmt.Errorf("%s: size mismatch (%d != %d)", name, n, f.UncompressedSize64)
+	}
+	return nil
+}
 func (a *localIPSW) tree() ([]byte, error) {
 	f := a.members[a.tree_]
 	r, err := f.Open()

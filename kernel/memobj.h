@@ -9,6 +9,7 @@
 // until a write occurs (on_write_fault / prepare_write), allowing repeated mach_vm_copy +
 // make_entry(VM_COPY) handoffs (e.g. lsd's 11.5 MiB CSStore) to run zero-copy.
 #pragma once
+#include <atomic>
 #include <cstdint>
 
 namespace idroid::memobj {
@@ -19,6 +20,14 @@ void init();
 // mach_make_memory_entry_64. *size in/out; returns a kern_return_t and the new entry's
 // send right name in *name.
 int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t parent, uint32_t* name);
+
+// Whose ledger an entry's pages may be given to (mach_memory_entry_ownership): an object of
+// its own made with MAP_MEM_NAMED_CREATE and MAP_MEM_LEDGER_TAGGED or MAP_MEM_PURGABLE, not
+// a copy or the pages of a region of no such object. An entry of part of such an object (a
+// sub-entry, a region over part of its mapping) is the object's own entry here, so it can
+// give them as XNU's cannot (tests/abi/deviations.txt).
+enum class Ledger : uint8_t { kNone, kTagged, kPurgeable };
+Ledger ledger_of(uint64_t index);
 
 // A port naming entry `index` is gone (its last send right was released).
 void port_gone(uint64_t index);
@@ -52,19 +61,44 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst);
 // yet (8). The pages before it are zeroed, it and those after it are left as they were.
 int zero(uint64_t addr, uint64_t size);
 
-// Async-signal-safe SIGSEGV (SEGV_ACCERR) handler hook: if `addr` lies in a write-protected
-// CoW snapshot range whose logical protection includes PROT_WRITE, restores writable
-// protection (letting Linux MAP_PRIVATE CoW duplicate only touched pages) and returns true.
+// Async-signal-safe SIGSEGV handler hooks: handle_write_fault() checks signal/code/pc
+// eligibility (accepting SEGV_ACCERR as well as SEGV_MAPERR for Linux 4.19 kernels with
+// CONFIG_SPECULATIVE_PAGE_FAULT, while rejecting instruction-fetch and user-sent signals)
+// and delegates to on_write_fault(). If `addr` lies in a write-protected CoW snapshot range
+// whose logical protection includes PROT_WRITE, restores writable protection (letting Linux
+// MAP_PRIVATE CoW duplicate only touched pages) and returns true. Another writer already
+// faulting on that range can retry once after the first removed the guard.
 bool on_write_fault(uint64_t addr);
+bool handle_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr);
 
 // Unprotects any write-protected CoW snapshot range overlapping [addr, addr + len) before
 // host kernel syscalls (read/pread/recv/madvise) write into it. Returns true if any range
 // was unprotected.
 bool prepare_write(uint64_t addr, uint64_t len);
 
+// What mach_vm_region answers: the first region of the guest's that ends above `at`, with its
+// logical protection. False: nothing above.
+struct Region {
+  uint64_t lo, hi, offset;
+  int prot;
+  bool shared;
+};
+bool region(uint64_t at, Region* out);
+
 // Keeps the per-process VMA cache in sync with unmaps, overwrites, mprotect, fork, and exec.
 void on_unmap(uint64_t addr, uint64_t len);
+// [addr, addr + len) is private anonymous memory ikernel has just made for the guest, readable and
+// writable (region_notes.h).
+void note_region(uint64_t addr, uint64_t len);
+// Its mapping becomes another, with the same bytes at the same place (vm::make_shareable).
+void forget_region(uint64_t addr, uint64_t len);
 void on_protect(uint64_t addr, uint64_t len, int new_prot);
+// Advances the per-process VMA snapshot generation. Any path that creates, replaces,
+// unmaps, or changes protection on a host mapping in [vm::kGuestLo, vm::guest_hi()) must
+// call bump_maps_gen() after its final mmap/munmap/mprotect/mremap syscall completes so
+// concurrent mach_vm_region snapshots never retain pre-mutation or intermediate reservations.
+inline std::atomic<uint64_t> g_maps_gen{1};
+inline void bump_maps_gen() { g_maps_gen.fetch_add(1, std::memory_order_release); }
 void reset_local();
 void reset_lock_after_fork();
 

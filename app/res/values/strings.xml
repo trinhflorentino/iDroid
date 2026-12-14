@@ -32,7 +32,8 @@
     <string name="device_kernel_bad">%1$s: %2$s or later is needed. A system update may bring one.</string>
     <string name="device_kernel_bad_pac">A kernel with the required PAC features was not found.</string>
     <string name="device_memory">Memory</string>
-    <string name="device_memory_ok">%1$s</string>
+    <string name="device_memory_supported">%1$s is supported. We recommend 8 GB.</string>
+    <string name="device_memory_experimental">Support for %1$s is experimental. Enable memory expansion if available. Android may stop iOS when memory runs low.</string>
     <string name="device_memory_low">%1$s: 8 GB is recommended. iOS may be slow, or Android may stop it.</string>
     <string name="device_storage">Free storage</string>
     <string name="device_storage_ok">%1$s free</string>
@@ -45,8 +46,13 @@
     <string name="gpu_body">iOS draws with this device\'s GPU where it can. Without it, iOS draws on the processor: it works, but slowly.</string>
     <string name="gpu_checking">Checking the GPU…</string>
     <string name="gpu_ok">The GPU can draw for iOS.</string>
+    <string name="gpu_experimental">Experimental GPU support (PanVK): the GPU can draw for iOS.</string>
+    <string name="gpu_services">The CPU draws iOS. The GPU can accelerate built-in wallpapers and, when installed, the camera provider.</string>
+    <string name="diag_service_gpu">CPU (limited GPU acceleration)</string>
     <string name="gpu_apps">The GPU can draw the faces and apps of the watch; the screen is put together on the processor.</string>
+    <string name="gpu_camera_unavailable">The iPhone camera needs GPU acceleration and will be unavailable.</string>
     <string name="gpu_no_host">This build of the app has no GPU support: iOS will draw on the processor.</string>
+    <string name="gpu_old_android">Hardware rendering needs Android 11 or later. iOS will draw on the CPU.</string>
     <string name="gpu_refused">The GPU cannot draw for iOS: iOS will draw on the processor (slower).</string>
     <string name="gpu_detail_missing">The GPU probe detail was not recorded.</string>
     <string name="gpu_copy">Copy</string>
@@ -103,14 +109,24 @@
     <string name="install_data">Making the data volume</string>
     <string name="install_start">Prepare</string>
     <string name="install_failed">Preparing failed: %1$s</string>
+    <string name="install_corrupt_download">A downloaded firmware file failed an integrity check and was removed. Continue the download to replace it.</string>
+    <string name="install_corrupt_local">The local IPSW failed an integrity check. Select a fresh IPSW or download the firmware.</string>
     <string name="install_keep_open">Estimating the time left…</string>
     <string name="time_left">about %1$s left</string>
     <string name="notification_title_install">Preparing the iOS firmware</string>
     <string name="firmware_delete">Delete the download</string>
 
+    <string name="notice_title">Expect a slow iPhone</string>
+    <string name="notice_banner_title">This device is below what iDroid recommends</string>
+    <string name="notice_banner_body">iOS will start and can be used, but it will be slow in places. That is expected on this device.</string>
+    <string name="notice_cpu">iOS draws on the processor instead of the GPU: animations and scrolling will stutter, and some screens or apps may not draw correctly.</string>
+    <string name="notice_memory">%1$s. 8 GB is recommended: apps may close when several are open, and Android may stop iOS when memory runs low.</string>
+    <string name="notice_expected">These are expected on this device, not bugs. If you report a problem, mention the device\'s model and memory, so that a real bug can be told apart from them.</string>
+    <string name="notice_continue">I understand</string>
+
     <string name="first_boot_title">The first start</string>
     <string name="first_boot_body">The first start of iOS builds its app registry and Home Screen. That takes <b>about a minute</b>. Later starts are faster.\n\n• Keep iDroid open and the screen on. Do not swipe it away from the recent apps: that stops iOS.\n• Better plugged in: it works the processor hard.\n• Android\'s back gesture from the left edge is iOS\'s back. The volume keys are the iPhone\'s.</string>
-    <string name="first_boot_body_mac">The first start of macOS boots to LoginWindow and builds the desktop session. That takes <b>about a minute</b>. Later starts are faster.\n\n• Sign in at LoginWindow with account <b>darwin</b> and initial password <b>darwin</b>.\n• Tap the floating <b>⌨</b> button in the bottom-right corner to open the Android keyboard and Mac modifier bar.\n• The screen acts as a relative trackpad: move one finger to steer the pointer, tap to click, and use two fingers to right-click or scroll.\n• Keep iDroid open and the screen on. Better plugged in: it works the processor hard.</string>
+    <string name="first_boot_body_mac">The first start of macOS boots to LoginWindow and builds the desktop session. That takes <b>about a minute</b>. Later starts are faster.\n\n• Sign in at LoginWindow with account <b>darwin</b> and initial password <b>darwin</b>.\n• Tap the floating <b>⌨</b> button in the bottom-right corner to open the Android keyboard and Mac modifier bar.\n• The screen acts as a relative trackpad: move one finger to steer the pointer, tap to click, hold still for half a second then slide to drag a window by its title bar, and use two fingers to right-click or scroll.\n• Keep iDroid open and the screen on. Better plugged in: it works the processor hard.</string>
     <string name="first_boot_start">Start iOS</string>
     <string name="first_boot_no_firmware">The firmware is not installed yet.</string>
 
@@ -122,14 +138,29 @@
     <string name="notification_title">Downloading the iOS firmware</string>
     <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">Install IPA</string>
-    <string name="ipa_pick_detail">Choose a local .ipa file to install in %1$s</string>
+    <string name="ipa_pick_detail">Choose a local .ipa or .tipa file to install in %1$s</string>
+    <string name="share_install">iDroid Assistant</string>
+    <string name="share_detail">Manage the iOS app for shared IPA and TIPA files and clipboard transfers</string>
+    <string name="share_detail_pad">Manage the iPad app for installing shared IPA and TIPA files</string>
+    <string name="helper_install_pad">Install iDroid Assistant to open shared IPA and TIPA files on iPad?</string>
+    <string name="helper_remove_pad">Uninstall iDroid Assistant and its iPad share extension?</string>
+    <string name="helper_unavailable">This build does not include iDroid Assistant.</string>
+    <string name="helper_install_confirm">Install iDroid Assistant in iOS? It replaces iDroid Clip.</string>
+    <string name="helper_remove_confirm">Uninstall iDroid Assistant? This removes clipboard transfers and the iOS share extension.</string>
+    <string name="helper_install">Install</string>
+    <string name="helper_update">Update assistant</string>
+    <string name="helper_remove">Uninstall</string>
+    <string name="helper_offline">Start iOS before uninstalling the assistant</string>
+    <string name="share_pending">Installing in iOS. Wait for the iDroid icon.</string>
+    <string name="share_failed">Cannot load iDroid Assistant</string>
     <string name="ipa_no_picker">No file picker available.</string>
     <string name="ipa_invalid_selection">Cannot read the selection. Choose a local IPA file.</string>
     <string name="ipa_target">Install in iOS</string>
-    <string name="ipa_not_ipa">Not an IPA file: %1$s</string>
+    <string name="ipa_not_ipa">Select an IPA or TIPA file: %1$s</string>
     <string name="ipa_not_zip">%1$s is not an IPA file (not a ZIP archive).</string>
     <string name="ipa_no_payload">%1$s has no app in it (no Payload folder).</string>
     <string name="ipa_no_ios">Set up iOS in iDroid first.</string>
+    <string name="ipa_storage_full">Storage filled up while unpacking the IPA. Free space and try again.</string>
     <string name="ipa_no_space">Not enough storage: %1$s needed, %2$s free.</string>
     <string name="ipa_phone_only">Apps are installed on the iPhone or the iPad: switch to one in Settings first.</string>
     <string name="ipa_read_failed">Could not read %1$s.</string>
@@ -147,10 +178,18 @@
     <string name="settings_title">Settings</string>
     <string name="settings_version">Version %1$s</string>
     <string name="settings_update">Check for updates</string>
+    <string name="settings_beta">Beta builds</string>
+    <string name="settings_beta_detail">Also offer builds of the latest code, made at every change</string>
+    <string name="settings_beta_note">Beta builds are published without being tested. Turned off, the one installed stays until the next release: Android does not install an older version over a newer one.</string>
     <string name="settings_device">Device</string>
     <string name="settings_device_current">running now</string>
     <string name="settings_device_switch">Switch to %1$s?</string>
     <string name="settings_device_switch_detail">%1$s is powered off; what is on it stays. A device without firmware yet downloads its own first.</string>
+    <string name="settings_nav_bar">Android navigation bar</string>
+    <string name="settings_nav_bar_on">Kept shown below the screen, so a swipe up from the bottom edge always reaches iOS</string>
+    <string name="settings_nav_bar_off">Hidden; a swipe from the bottom edge can bring it back</string>
+    <string name="settings_camera">iPhone camera</string>
+    <string name="settings_camera_detail">Turn off to reduce memory and GPU use when you don’t need the camera. Takes effect the next time iOS starts.</string>
     <string name="settings_pip">Picture-in-picture</string>
     <string name="settings_pip_on">Show the %1$s in a small window when you go Home on Android</string>
     <string name="settings_pip_off">Send the %1$s to the background when you go Home on Android</string>
@@ -158,6 +197,26 @@
     <string name="settings_watch_charger_on">Charges with this phone, and shows Nightstand mode when left alone</string>
     <string name="settings_watch_charger_off">On the wrist, running on its battery</string>
     <string name="settings_device_busy">A firmware is being downloaded or installed. Pause it or let it finish first.</string>
+    <string name="settings_delete_system">Delete a system</string>
+    <string name="settings_delete_system_detail">Free the storage an installed system takes</string>
+    <string name="settings_delete_system_choose">Delete which system?</string>
+    <string name="settings_delete_system_confirm">Delete %2$s\'s %1$s?</string>
+    <string name="settings_delete_system_confirm_detail">Its apps and data are deleted with it. To use %1$s again, its firmware is downloaded and prepared again.</string>
+    <string name="settings_delete_system_running">%1$s is powered off first.</string>
+    <string name="settings_delete_system_delete">Delete</string>
+    <string name="settings_delete_system_done">System deleted: %1$s freed</string>
+    <string name="settings_delete_system_failed">Not all of the system could be deleted.</string>
+    <string name="settings_mac_touch">macOS touch input</string>
+    <string name="settings_mac_touchscreen">Native touchscreen</string>
+    <string name="settings_mac_trackpad">Trackpad</string>
+    <string name="settings_mac_touch_external">When macOS is shown on an external screen, this device acts as a trackpad.</string>
+    <string name="settings_refresh">Refresh rate</string>
+    <string name="settings_refresh_auto">Auto</string>
+    <string name="settings_refresh_auto_detail">Auto: draws as fast as this screen refreshes</string>
+    <string name="settings_refresh_60">60 Hz</string>
+    <string name="settings_refresh_60_detail">60 Hz: steadier motion and less battery use</string>
+    <string name="settings_refresh_30">30 Hz (low-end devices)</string>
+    <string name="settings_refresh_30_detail">30 Hz: the least work for a slow processor</string>
     <string name="settings_turnip_mode">Turnip GPU Mode</string>
     <string name="settings_turnip_detail">%1$s</string>
     <string name="settings_turnip_safe">Safe (No UBWC)</string>
@@ -187,6 +246,7 @@
 
     <!-- New versions (UpdateCheck). -->
     <string name="update_title">iDroid %1$s is available (this is %2$s)</string>
+    <string name="update_title_beta">Beta build %1$s is available (this is %2$s)</string>
     <string name="update_no_notes">This release has no notes.</string>
     <string name="update_download">Download</string>
     <string name="update_later">Later</string>
@@ -205,6 +265,14 @@
     <string-array name="diag_heat"><item>None</item><item>Light</item><item>Moderate</item><item>Severe</item><item>Critical</item><item>Emergency</item><item>Shutdown</item></string-array>
 
     <string name="exit_title">Last guest failure</string>
+    <string name="crashes_title">App and extension crashes</string>
+    <string name="crashes_detail">View process names, signals and counts on this device</string>
+    <string name="crashes_reading">Reading recent reports…</string>
+    <string name="crashes_scope">Up to %1$d groups from the last %2$d KiB of the guest log, newest first. Only recognized names matching their bundles are included. Counts group reports by process name, type and signal. A crash here can occur while the system keeps running.</string>
+    <string name="crashes_empty">No matching crash reports found.</string>
+    <string name="crashes_failed">Could not read this log. Try again later.</string>
+    <string name="crashes_app">App · %1$s\n%2$s × %3$d</string>
+    <string name="crashes_extension">Extension · %1$s\n%2$s × %3$d</string>
     <string name="exit_detail">Preview a local summary without logs or screenshots</string>
     <string name="exit_empty">No failure recorded.</string>
     <string name="exit_share">Share summary</string>
@@ -212,4 +280,7 @@
     <string name="exit_launch">Kernel launch failed</string>
     <string name="exit_status">Guest exited after %1$d s (status %2$d)\nLast log category (may be unrelated) — %3$s</string>
     <string-array name="exit_categories"><item>unknown</item><item>guest breakpoint</item><item>panic</item><item>abort</item><item>exit</item></string-array>
+    <string name="running_channel">System running</string>
+    <string name="running_title">iOS is running</string>
+    <string name="running_text">Kept running in the background, so its notifications and timers go on.</string>
 </resources>

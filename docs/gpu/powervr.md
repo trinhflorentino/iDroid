@@ -54,6 +54,28 @@ With the hint, a frame took 12.2 to 13.4 ms from its swap to the window's pictur
 against the panel's 8.33. An earlier build on the same phone, before v0.5, showed 87 to 92
 without the hint and 110 to 117 with it.
 
+## The D-Series (Pixel 10 Pro, Tensor G5)
+
+The Pixel 10 Pro's GPU, a PowerVR D-Series DXT-48-1536 MC1, has the same driver (26.1) and reads
+`[[color(n)]]` through `VK_EXT_shader_tile_image` too, so it takes the same paths and every change
+here. Home Screen page drags, **measured** 2026-12-12 on v0.6 in the same way (on its 1280×2856
+screen a page drag is `input swipe 1126 1540 154 1540 500`): one boot, three runs of eight drags,
+the phone's skin at 34.5 °C. The system never fell to a third of one CPU: the Clock icon's
+second hand keeps the Home Screen drawing about 11 frames a second, so the drags started with
+it at about two CPUs.
+
+| Run | Drags | Frames a second |
+| --- | --- | --- |
+| 1 | back to back | 101 to 109 |
+| 2 | a quarter of a second apart | 86 to 99 |
+| 3 | a quarter of a second apart | 85 to 104 |
+
+The pauses between drags fall inside some seconds, which is why the second and third runs show
+fewer frames. A frame took 12.1 to 13.2 ms from its swap to the window's picture at the median,
+against a target of 6.25 ms. Drags into the App Library are bound by the GPU instead. Its blurred
+backgrounds kept the GPU busy about 940 ms of each second (about 14 render passes and 15 compute
+dispatches a frame), and frames held at 40 a second.
+
 ## Fewer bytes synced and copied per frame
 
 reims-vgpu keeps a copy of each piece of guest memory the GPU uses (the GPU cannot import the

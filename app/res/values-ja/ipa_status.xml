@@ -1,0 +1,31 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="ipa_history">IPA インストール履歴</string>
+    <string name="ipa_history_detail">進行状況、登録結果、ロールバック履歴</string>
+    <string name="ipa_status_error">インストール状態を保存できませんでした。</string>
+    <string name="ipa_none">この環境ではまだインストール履歴がありません。</string>
+    <string name="ipa_note">登録完了は初回起動の成功を保証しません。インストール続行中もこの画面を閉じられます。</string>
+    <string name="ipa_queued_job">待機中</string>
+    <string name="ipa_unpacking">展開中</string>
+    <string name="ipa_waiting">iOS の待機中</string>
+    <string name="ipa_checking">アプリを確認中</string>
+    <string name="ipa_moving">アプリバンドルを置き換え中</string>
+    <string name="ipa_registering">iOS に登録中</string>
+    <string name="ipa_installed">iOS に登録済み</string>
+    <string name="ipa_restoring">前のバージョンを復元中</string>
+    <string name="ipa_restored">更新に失敗しました · 前のバージョンを復元しました</string>
+    <string name="ipa_recovery">復元待ち · iOS を再起動して再試行してください</string>
+    <string name="ipa_invalid">アプリの検証に失敗しました</string>
+    <string name="ipa_failed">インストールに失敗しました</string>
+    <string name="ipa_unpack_failed">展開に失敗しました</string>
+    <string name="ipa_interrupted">展開が中断されました · もう一度 IPA を選択してください</string>
+    <string name="ipa_unpacked">%1$s を展開しました</string>
+    <string name="ipa_result_unknown">インストール結果を待機中</string>
+    <string name="ipa_move_reason">アプリバンドルの移動に失敗しました。</string>
+    <string name="ipa_register_reason">LaunchServices へのアプリ登録に失敗しました。</string>
+    <string name="ipa_interrupted_reason">インストールが中断されました。</string>
+    <string name="ipa_bad_executable">アプリの実行ファイルが見つからないか不完全です。</string>
+    <string name="ipa_bad_info">Info.plist のアプリ情報が不足しているか無効です。</string>
+    <string name="ipa_bad_payload">Payload にはアプリが 1 つだけ含まれている必要があります。</string>
+    <string name="ipa_no_receipt">インストール結果を取得できませんでした。ホーム画面を確認してください。</string>
+</resources>

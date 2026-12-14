@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -33,6 +34,7 @@
 extern int __proc_info(int callnum, int pid, uint32_t flavor, uint64_t arg, void* buffer, int buffersize);
 extern int __mac_syscall(const char* policy, int call, void* arg);
 extern int fileport_makeport(int fd, mach_port_t* port);
+extern size_t os_proc_available_memory(void);
 extern kern_return_t mach_voucher_attr_command(mach_voucher_t, mach_voucher_attr_key_t, mach_voucher_attr_command_t,
                                                mach_voucher_attr_content_t, mach_voucher_attr_content_size_t,
                                                mach_voucher_attr_content_t, mach_voucher_attr_content_size_t*);
@@ -42,6 +44,8 @@ extern kern_return_t mach_vm_copy(vm_map_t, mach_vm_address_t, mach_vm_size_t, m
 extern kern_return_t mach_vm_map(vm_map_t, mach_vm_address_t*, mach_vm_size_t, mach_vm_offset_t, int,
                                  mem_entry_name_port_t, memory_object_offset_t, boolean_t,
                                  vm_prot_t, vm_prot_t, vm_inherit_t);
+extern kern_return_t mach_vm_region_recurse(vm_map_t, mach_vm_address_t*, mach_vm_size_t*, natural_t*,
+                                            vm_region_recurse_info_t, mach_msg_type_number_t*);
 
 static void* pidpath_worker(void* arg) {
   int* fail = (int*)arg;
@@ -59,6 +63,118 @@ static void* pidpath_worker(void* arg) {
 
 int main(void) {
   int bad = 0;
+  {
+    // Activity Monitor reads an out-of-line array, with separate CPU and word counts.
+    mach_port_t host = mach_host_self();
+    natural_t cpus = 0;
+    processor_info_array_t info = NULL;
+    mach_msg_type_number_t words = 0;
+    kern_return_t kr = host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &cpus, &info, &words);
+    int ok = kr == KERN_SUCCESS && info && cpus > 0 && words == cpus * PROCESSOR_CPU_LOAD_INFO_COUNT;
+    if (kr == KERN_SUCCESS && info)
+      ok &= vm_deallocate(mach_task_self(), (vm_address_t)info, words * sizeof(*info)) == KERN_SUCCESS;
+    mach_port_deallocate(mach_task_self(), host);
+    printf("host_processor_info: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+  {
+    // Activity Monitor queries processor set load, Mach port counts, VM recurse, and proc_cputype.
+    mach_port_t host = mach_host_self();
+    processor_set_name_array_t sets = NULL;
+    mach_msg_type_number_t nsets = 0;
+    kern_return_t kr = host_processor_sets(host, &sets, &nsets);
+    int ok = kr == KERN_SUCCESS && sets && nsets >= 1;
+    if (ok) {
+      processor_set_load_info_data_t load = {};
+      mach_msg_type_number_t cnt = PROCESSOR_SET_LOAD_INFO_COUNT;
+      ok &= processor_set_statistics(sets[0], PROCESSOR_SET_LOAD_INFO, (processor_set_info_t)&load, &cnt) == KERN_SUCCESS &&
+            cnt == PROCESSOR_SET_LOAD_INFO_COUNT && load.task_count >= 1 && load.thread_count >= 1;
+      for (mach_msg_type_number_t i = 0; i < nsets; ++i)
+        mach_port_deallocate(mach_task_self(), sets[i]);
+      vm_deallocate(mach_task_self(), (vm_address_t)sets, nsets * sizeof(*sets));
+    }
+    mach_port_deallocate(mach_task_self(), host);
+
+    ipc_info_space_basic_t space = {};
+    ok &= mach_port_space_basic_info(mach_task_self(), &space) == KERN_SUCCESS &&
+          space.iisb_table_size > 0 && space.iisb_table_inuse > 0;
+
+    mach_vm_address_t addr = (mach_vm_address_t)(uintptr_t)&ok;
+    mach_vm_size_t sz = 0;
+    natural_t depth = 0;
+    uint32_t sub[16] = {};
+    mach_msg_type_number_t scnt = 16;
+    ok &= mach_vm_region_recurse(mach_task_self(), &addr, &sz, &depth, (vm_region_recurse_info_t)sub, &scnt) == KERN_SUCCESS &&
+          sz > 0 && scnt == 16;
+    addr = (mach_vm_address_t)(uintptr_t)&ok;
+    scnt = 12;
+    ok &= mach_vm_region_recurse(mach_task_self(), &addr, &sz, &depth, (vm_region_recurse_info_t)sub, &scnt) == KERN_SUCCESS &&
+          sz > 0 && scnt == 12;
+
+    // Isolate a 64 KiB anonymous mapping with PROT_NONE guards so Linux cannot merge it with
+    // touched neighbor VMAs; untouched it reports 0 resident pages, and >= 2 after faulting 2 pages.
+    uint8_t* guard = mmap(NULL, 98304, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (guard != MAP_FAILED) {
+      mprotect(guard, 16384, PROT_NONE);
+      mprotect(guard + 81920, 16384, PROT_NONE);
+      uint8_t* probe = guard + 16384;
+      addr = (mach_vm_address_t)(uintptr_t)probe;
+      depth = 0;
+      scnt = 16;
+      memset(sub, 0, sizeof sub);
+      ok &= mach_vm_region_recurse(mach_task_self(), &addr, &sz, &depth, (vm_region_recurse_info_t)sub, &scnt) == KERN_SUCCESS &&
+            sub[6] == 0;
+      probe[0] = 1;
+      probe[16384] = 2;
+      addr = (mach_vm_address_t)(uintptr_t)probe;
+      depth = 0;
+      scnt = 16;
+      memset(sub, 0, sizeof sub);
+      ok &= mach_vm_region_recurse(mach_task_self(), &addr, &sz, &depth, (vm_region_recurse_info_t)sub, &scnt) == KERN_SUCCESS &&
+            sub[6] >= 2;
+      munmap(guard, 98304);
+    } else {
+      ok = 0;
+    }
+
+    uint32_t ws[8] = {};
+    mach_msg_type_number_t wcnt = 8;
+    ok &= task_info(mach_task_self(), 25 /*TASK_WAIT_STATE_INFO*/, (task_info_t)ws, &wcnt) == KERN_SUCCESS && wcnt == 8;
+    wcnt = 4;
+    ok &= task_info(mach_task_self(), 25 /*TASK_WAIT_STATE_INFO*/, (task_info_t)ws, &wcnt) == KERN_INVALID_ARGUMENT;
+
+    int oid[3] = {};
+    size_t oid_len = sizeof(oid) / sizeof(oid[0]);
+    ok &= sysctlnametomib("sysctl.proc_cputype", oid, &oid_len) == 0 && oid_len == 1;
+    if (ok) {
+      int32_t ct = 0;
+      size_t ct_len = sizeof ct;
+      ok &= sysctl(oid, 1, &ct, &ct_len, NULL, 0) == 0 && ct == 0x0100000c;
+      ct = 0;
+      ct_len = sizeof ct;
+      ok &= sysctlbyname("sysctl.proc_cputype", &ct, &ct_len, NULL, 0) == 0 && ct == 0x0100000c;
+      int32_t wr = 0;
+      errno = 0;
+      ok &= sysctlbyname("sysctl.proc_cputype", NULL, NULL, &wr, sizeof wr) == -1 && errno == EPERM;
+      oid[1] = getpid();
+      ct = 0;
+      ct_len = sizeof ct;
+      ok &= sysctl(oid, 2, &ct, &ct_len, NULL, 0) == 0 && ct == 0x0100000c;
+      errno = 0;
+      ok &= sysctl(oid, 2, NULL, NULL, &wr, sizeof wr) == -1 && errno == EPERM;
+      oid[1] = 999999;
+      ct_len = sizeof ct;
+      errno = 0;
+      ok &= sysctl(oid, 2, &ct, &ct_len, NULL, 0) == -1 && errno == ESRCH;
+    }
+
+    int32_t plvl = 0;
+    size_t plen = sizeof plvl;
+    ok &= sysctlbyname("kern.memorystatus_vm_pressure_level", &plvl, &plen, NULL, 0) == 0 &&
+          (plvl == 1 || plvl == 2 || plvl == 4);
+    printf("monitor_stats: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
 
   // 1. PROC_PIDPATHINFO return value & multithreaded safety.
   {
@@ -631,6 +747,69 @@ int main(void) {
       ok = 0;
     }
     printf("pipe2+dup3: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  // 15. task_info arm64 Darwin ABI flavors: TASK_BASIC_INFO (64_2=18), TASK_BASIC_INFO_32 (4),
+  //     TASK_THREAD_TIMES_INFO (3), TASK_EVENTS_INFO (2), MACH_TASK_BASIC_INFO (20), TASK_VM_INFO (22).
+  {
+    int ok = 1;
+    task_basic_info_data_t tb = {};
+    mach_msg_type_number_t cnt = TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_BASIC_INFO, (task_info_t)&tb, &cnt) != KERN_SUCCESS ||
+        cnt != TASK_BASIC_INFO_COUNT || tb.virtual_size == 0 || tb.virtual_size > (32ull << 30) ||
+        tb.resident_size == 0) {
+      ok = 0;
+    }
+    task_basic_info_32_data_t tb32 = {};
+    cnt = TASK_BASIC_INFO_32_COUNT;
+    if (task_info(mach_task_self(), TASK_BASIC_INFO_32, (task_info_t)&tb32, &cnt) != KERN_SUCCESS ||
+        cnt != TASK_BASIC_INFO_32_COUNT || tb32.resident_size == 0) {
+      ok = 0;
+    }
+    task_thread_times_info_data_t tt = {};
+    cnt = TASK_THREAD_TIMES_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_THREAD_TIMES_INFO, (task_info_t)&tt, &cnt) != KERN_SUCCESS ||
+        cnt != TASK_THREAD_TIMES_INFO_COUNT) {
+      ok = 0;
+    }
+    task_events_info_data_t te = {};
+    cnt = TASK_EVENTS_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&te, &cnt) != KERN_SUCCESS ||
+        cnt != TASK_EVENTS_INFO_COUNT) {
+      ok = 0;
+    }
+    mach_task_basic_info_data_t mtb = {};
+    cnt = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&mtb, &cnt) != KERN_SUCCESS ||
+        cnt != MACH_TASK_BASIC_INFO_COUNT || mtb.virtual_size == 0 || mtb.virtual_size > (32ull << 30) ||
+        mtb.resident_size == 0 || mtb.resident_size_max < mtb.resident_size) {
+      ok = 0;
+    }
+    task_vm_info_data_t tvm = {};
+    cnt = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&tvm, &cnt) != KERN_SUCCESS ||
+        cnt != TASK_VM_INFO_COUNT || tvm.virtual_size == 0 || tvm.virtual_size > (32ull << 30) ||
+        tvm.resident_size == 0 || tvm.resident_size_peak < tvm.resident_size ||
+        tvm.min_address != 0x100000000ull || tvm.max_address <= tvm.min_address) {
+      ok = 0;
+    }
+    printf("task_info ABI: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  // 16. memorystatus_available_memory (syscall 534 / os_proc_available_memory) agrees with
+  //     TASK_VM_INFO.limit_bytes_remaining within sampling drift.
+  {
+    task_vm_info_data_t tvm = {};
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&tvm, &cnt);
+    size_t avail = os_proc_available_memory();
+    uint64_t rem = tvm.limit_bytes_remaining;
+    uint64_t diff = avail > rem ? (avail - rem) : (rem - avail);
+    int ok = (kr == KERN_SUCCESS && cnt == TASK_VM_INFO_COUNT && avail > 0 && diff <= (64ull << 20));
+    printf("os_proc_available_memory: %zu MiB vs limit_bytes_remaining %llu MiB -> %s\n",
+           avail >> 20, (unsigned long long)(rem >> 20), ok ? "ok" : "FAIL");
     bad += !ok;
   }
 

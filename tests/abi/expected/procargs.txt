@@ -1,0 +1,8 @@
+self sizing: r=0 errno=0 has_len=1
+self read: r=0 errno=0 argc_pos=1 has_path=1 has_argv0=1
+self buffer 0: r=-1 errno=22
+self buffer 4: r=-1 errno=22
+self write: r=-1 errno=1
+missing pid: r=-1 errno=22
+other uid (pid 1): r=-1 errno=22
+end: reached

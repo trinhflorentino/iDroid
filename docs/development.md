@@ -29,8 +29,8 @@ Two locations on a device can hold the firmware, selected via `IDROID_TARGET`
 - **`app`:** the Android app's own data directory (`/data/user/0/dev.idroid.panel/files`),
   accessed as the app's user via `run-as dev.idroid.panel`.
 
-- **`local`:** this machine, which must be arm64 Linux (5.13 or later; 5.10 where the
-  processor has no PAuth), with no device and no `adb`. `ikernel` is a static binary that
+- **`local`:** this arm64 Linux machine (5.13 or later with PAuth, 4.19 or later
+  without PAuth), with no device and no `adb`. `ikernel` is a static binary that
   needs only the Linux kernel, so the Android build (`build/android/ikernel`) runs there as
   it is. The firmware lives in `work/local/root` (or `$IDROID_LOCAL_DIR/root`). See
   [Running without a device](#running-without-a-device-idroid_targetlocal).
@@ -93,6 +93,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--log trap,missing,load,vm,path,enter,caller,frames,signals` | What to trace: every trap, unimplemented calls, loaded images, memory operations, path translation, trap entries, callers' stacks; `frames` logs once per second the display swaps shown and how long each waited; `signals` logs once per second, per process, how often guest code came back through a host signal (SIGSYS, an emulated instruction, a copy-on-write fault) beside the fast svc path, and the busiest sites with their shared-cache offsets and images |
 | `--only PROG,…` | Trace only the named programs |
 | `--guest-env K=V` | Add an environment variable to traced programs (`OS_ACTIVITY_DT_MODE=1` routes `os_log` to `stderr`) |
+| `--system-env K=V` | Add an environment variable to every program, whatever `--only` names (the app passes the GPU's settings this way, so tracing a few programs leaves rendering alone) |
 | `--probe ADDR[:HITS[:REG:OFF[:OFF2]]]` | Log registers (and optional memory dereference) when execution hits a guest address |
 | `--probe-after N` | Delay `--probe` activation until `N` traps have elapsed |
 | `--poke ADDR=INSN` | Patch a 32-bit instruction at a guest address |

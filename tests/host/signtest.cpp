@@ -2,8 +2,9 @@
 
 // Host test of Mach-O ad-hoc signing (guest/installer/adhoc_sign.h): verifies SHA-256
 // test vectors, signing of unsigned thin and fat arm64 Mach-O binaries, idempotency on
-// already-signed binaries, safe skipping of non-Mach-O files and symlinks, and atomic
-// temp-file safety without colliding with existing bundle entries.
+// already-signed binaries, safe skipping of non-Mach-O files and symlinks, atomic
+// temp-file safety without colliding with existing bundle entries, and an app's main
+// executable signed with a team and entitlements (XML and DER, in their special slots).
 //   scripts/test-host.sh
 #include <dirent.h>
 #include <fcntl.h>
@@ -267,6 +268,87 @@ int main() {
           "idempotent re-sign skips already-signed MH_EXECUTE");
     std::vector<uint8_t> after;
     check(read_file(p, &after) && after == signed_bytes, "re-sign left bytes untouched");
+    unlink(p.c_str());
+  }
+
+  // 2b. An app's entitlements, and a main executable signed with them and a team
+  {
+    uint8_t *xml = nullptr, *der = nullptr;
+    size_t xml_len = 0, der_len = 0;
+    check(adhoc_app_entitlements("IDROIDAPPS", "com.example.app", &xml, &xml_len, &der, &der_len),
+          "build app entitlements");
+    // What macOS codesign(1) writes as the DER entitlements for the same plist.
+    check(to_hex(der, der_len) ==
+              "7081a7020101b081a130340c166170706c69636174696f6e2d6964656e7469666965720c1a4944524f4944"
+              "415050532e636f6d2e6578616d706c652e61707030310c23636f6d2e6170706c652e646576656c6f706572"
+              "2e7465616d2d6964656e7469666965720c0a4944524f49444150505330360c166b6579636861696e2d6163"
+              "636573732d67726f757073301c0c1a4944524f4944415050532e636f6d2e6578616d706c652e617070",
+          "DER entitlements match codesign's");
+    std::string x(reinterpret_cast<const char*>(xml), xml_len);
+    check(x.find("<key>keychain-access-groups</key>\n\t<array>\n\t\t<string>IDROIDAPPS.com.example.app</string>") !=
+                  std::string::npos &&
+              x.find("<key>application-identifier</key>\n\t<string>IDROIDAPPS.com.example.app</string>") !=
+                  std::string::npos,
+          "XML entitlements name the access group and application identifier");
+    uint8_t *x2 = nullptr, *d2 = nullptr;
+    size_t x2_len = 0, d2_len = 0;
+    check(adhoc_app_entitlements("T", "a<b&c", &x2, &x2_len, &d2, &d2_len) &&
+              std::string(reinterpret_cast<const char*>(x2), x2_len).find("T.a&lt;b&amp;c") != std::string::npos,
+          "XML entitlements escape markup");
+    free(x2);
+    free(d2);
+
+    std::string p = std::string(dir) + "/Entitled";
+    auto raw = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_EXECUTE, 0x8000, 0x124);
+    check(write_file(p, raw.data(), raw.size()), "write entitled MH_EXECUTE");
+    struct AdhocSignInfo info = {"com.example.app", "IDROIDAPPS", xml, xml_len, der, der_len};
+    check(adhoc_sign_file_info(p.c_str(), &info) == ADHOC_SIGN_SIGNED, "sign MH_EXECUTE with entitlements");
+    std::vector<uint8_t> b;
+    check(read_file(p, &b), "read entitled MH_EXECUTE");
+    // LC_CODE_SIGNATURE is the last load command added.
+    uint32_t sizeofcmds = adhoc_le32(&b[20]);
+    const uint8_t* lc = &b[32 + sizeofcmds - 16];
+    bool ok = adhoc_le32(lc) == ADHOC_LC_CODE_SIGNATURE;
+    uint32_t cs_off = adhoc_le32(lc + 8), cs_size = adhoc_le32(lc + 12);
+    ok = ok && (uint64_t)cs_off + cs_size == b.size();
+    const uint8_t* sb = ok ? &b[cs_off] : nullptr;
+    ok = ok && adhoc_be32(sb) == ADHOC_CSMAGIC_EMBEDDED_SIGNATURE && adhoc_be32(sb + 8) == 4;
+    static const uint32_t kTypes[4] = {0, 2, 5, 7};
+    static const uint32_t kMagics[4] = {ADHOC_CSMAGIC_CODEDIRECTORY, ADHOC_CSMAGIC_REQUIREMENTS,
+                                        ADHOC_CSMAGIC_EMBEDDED_ENTITLEMENTS,
+                                        ADHOC_CSMAGIC_EMBEDDED_DER_ENTITLEMENTS};
+    const uint8_t* blobs[4] = {};
+    for (int i = 0; ok && i < 4; ++i) {
+      ok = adhoc_be32(sb + 12 + i * 8) == kTypes[i];
+      blobs[i] = sb + adhoc_be32(sb + 16 + i * 8);
+      ok = ok && adhoc_be32(blobs[i]) == kMagics[i];
+    }
+    check(ok, "superblob holds CodeDirectory, requirements, XML and DER entitlements");
+    if (ok) {
+      const uint8_t* cd = blobs[0];
+      uint32_t hash_off = adhoc_be32(cd + 16), n_spec = adhoc_be32(cd + 24), team_off = adhoc_be32(cd + 48);
+      check(n_spec == 7, "CodeDirectory has 7 special slots");
+      check(team_off && strcmp(reinterpret_cast<const char*>(cd + team_off), "IDROIDAPPS") == 0,
+            "CodeDirectory names the team");
+      check(strcmp(reinterpret_cast<const char*>(cd + adhoc_be32(cd + 20)), "com.example.app") == 0,
+            "CodeDirectory keeps the identifier");
+      check(adhoc_be32(blobs[2] + 4) == 8 + xml_len && memcmp(blobs[2] + 8, xml, xml_len) == 0 &&
+                adhoc_be32(blobs[3] + 4) == 8 + der_len && memcmp(blobs[3] + 8, der, der_len) == 0,
+            "entitlement blobs carry the payloads");
+      bool slots = true;
+      for (uint32_t slot = 1; slot <= 7; ++slot) {
+        uint8_t want[32] = {};
+        int i = slot == 2 ? 1 : slot == 5 ? 2 : slot == 7 ? 3 : -1;
+        if (i > 0) adhoc_sha256(blobs[i], adhoc_be32(blobs[i] + 4), want);
+        slots = slots && memcmp(cd + hash_off - slot * 32, want, 32) == 0;
+      }
+      check(slots, "special slots hash the blobs present, zero otherwise");
+      uint8_t first[32];
+      adhoc_sha256(b.data(), 16384, first);
+      check(memcmp(cd + hash_off, first, 32) == 0, "code slot 0 follows the special slots");
+    }
+    free(xml);
+    free(der);
     unlink(p.c_str());
   }
 

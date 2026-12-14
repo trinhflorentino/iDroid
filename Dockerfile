@@ -28,11 +28,12 @@ RUN cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
  && strip /build/ikernel
 
 FROM golang:1.26 AS fwprep-builder
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends patch zlib1g-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /src/tools/fwprep
 COPY tools/fwprep/go.mod tools/fwprep/go.sum ./
 RUN go mod download
 COPY tools/fwprep ./
-RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /build/fwprep . \
+RUN CGO_ENABLED=1 ./with-apfs.sh build -trimpath -ldflags="-s -w" -o /build/fwprep . \
  && MODS="$(go env GOMODCACHE)" \
  && { \
       echo "== Go $(go env GOVERSION)"; cat "$(go env GOROOT)/LICENSE"; echo; \
@@ -49,6 +50,7 @@ RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /build/fwprep . \
 FROM debian:bookworm-slim
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
       ca-certificates \
+      zlib1g \
       python3 \
       python3-pil \
       tini \

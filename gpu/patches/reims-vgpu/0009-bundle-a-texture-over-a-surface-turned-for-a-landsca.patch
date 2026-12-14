@@ -4,26 +4,38 @@ Date: Wed, 9 Dec 2026 20:37:32 +0800
 Subject: [PATCH] bundle: a texture over a surface turned for a landscape
  display
 
-For a landscape display orientation Core Animation draws the frame through a turned texture: it
-swaps the descriptor's width and height, sets rotation 3 and asks
-newTextureWithDescriptor:iosurface:plane: for it over the portrait framebuffer. The bundle
-ignored the rotation, and its stride check ended backboardd. Such a texture is now a Private
-texture of the descriptor's shape, and a command buffer that renders into it draws it turned
-into the surface as its last pass before the commit (RgfxRotatedSurface).
+In landscape Core Animation asks for a texture with the width and height
+swapped and rotation 3 over the portrait framebuffer. Validating that
+width against the surface's row would end backboardd.
+
+On an M4, drawing uses the requested dimensions, but a shader reading the
+same texture sees the physical plane, as does another texture over the
+surface. Both see a stored pass before the command buffer ends. Returning
+the drawing texture instead makes backdrop captures sample a sideways,
+stretched part of the frame.
+
+Keep the surface texture and its views for reads. Substitute a private
+drawing target for colour and resolve attachments only. Invert the turn
+on Load and turn the result back at Store or resolve, after the last
+parallel sub-encoder, using the usual IOSurface tracking.
 
 iDroid: 74a402a
 Upstream-Status: Pending
+Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
- guest/bundle/src/RgfxCommandObjects.mm        |  14 ++
- guest/bundle/src/RgfxMetalDevice+Resources.mm |   6 +
- guest/bundle/src/RgfxRotatedSurface.h         |  61 +++++
- guest/bundle/src/RgfxRotatedSurface.mm        | 214 ++++++++++++++++++
- 4 files changed, 295 insertions(+)
+ guest/bundle/src/RgfxCommandObjects.mm        |  45 +++-
+ guest/bundle/src/RgfxMetalDevice+Resources.mm |   4 +
+ guest/bundle/src/RgfxRotatedSurface.h         |  56 +++++
+ guest/bundle/src/RgfxRotatedSurface.mm        | 224 ++++++++++++++++++
+ guest/bundle/src/RgfxTexture.h                |   8 +
+ guest/bundle/src/RgfxTexture.mm               |  34 ++-
+ 6 files changed, 359 insertions(+), 12 deletions(-)
  create mode 100644 guest/bundle/src/RgfxRotatedSurface.h
  create mode 100644 guest/bundle/src/RgfxRotatedSurface.mm
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a7124406451a80f 100644
+index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..0b5a85838ca541b9e77b9b4c279f003c10398933 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
 @@ -62,6 +62,7 @@
@@ -34,49 +46,139 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  #import "RgfxUnsupported.h"
  #import "RgfxUploads.h"
  
-@@ -1939,6 +1940,9 @@ enum RgfxStage : unsigned {
- 	// names leaves the host before it runs, as Metal's buffer with retained references keeps what
- 	// it encodes.
- 	RgfxKept _kept;
-+	// The turned surface textures its render passes draw into, turned into their surfaces as
-+	// its last passes at its commit (RgfxRotatedSurface.h); nil for none.
-+	NSMutableArray *_rotatedWrites;
- 	// The IOSurface copies this buffer writes, written back to their surfaces' pages
- 	// when it completes (RgfxIOSurface.h).
- 	std::vector<std::shared_ptr<void>> _surfaceWrites;
-@@ -2145,6 +2149,7 @@ enum RgfxStage : unsigned {
+@@ -1731,7 +1732,7 @@ - (dispatch_group_t)rgfxCommittedGroup
+ 
+ // The delivery entries the reader's handlers call (defined below); declared here so the
+ // lambdas in `commit` see their signatures.
+-@interface RgfxCmdBuffer ()
++@interface RgfxCmdBuffer () <RgfxTurnBuffer>
+ - (void)rgfxHostDone:(const RgfxCbComplete *)msg;
+ - (void)rgfxDeliverCompletion:(const RgfxCbComplete *)msg;
+ - (void)rgfxWriteBackAndRetire:(uint64_t)seqno;
+@@ -1749,6 +1750,7 @@ - (void)rgfxTakeStopped;
+ // The encoders' inline bytes go to their command buffer's upload arena, handed over as the
+ // command buffer vends them.
+ @interface RgfxRenderCommandEncoder ()
++@property(nonatomic, strong) MTLRenderPassDescriptor *rgfxRotatedStores;
+ // At a draw: each stage's bound textures over IOSurfaces its function writes, as written. Direct:
+ // a draw calls it with no message.
+ - (void)rgfxNoteDrawWrites __attribute__((objc_direct));
+@@ -1780,6 +1782,7 @@ - (void)rgfxSetCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
+ - (void)rgfxSetBarrierSlot:(const RgfxBarrierSlot &)slot;
+ @end
+ @interface RgfxParallelRenderCommandEncoder ()
++@property(nonatomic, strong) MTLRenderPassDescriptor *rgfxRotatedStores;
+ // The command buffer that made it (commandBuffer).
+ - (void)rgfxSetCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
+ - (void)rgfxSetUploads:(std::shared_ptr<RgfxUploadArena>)uploads;
+@@ -2135,15 +2138,24 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
+ 
+ - (nullable id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:
+     (MTLRenderPassDescriptor *)renderPassDescriptor
++{
++	return [self rgfxRenderEncoder:renderPassDescriptor rotateTargets:YES];
++}
++
++- (nullable id<MTLRenderCommandEncoder>)rgfxRenderEncoder:(MTLRenderPassDescriptor *)renderPassDescriptor
++                                            rotateTargets:(BOOL)rotate
+ {
+ 	[self rgfxEndAtSecondEncoder:"renderCommandEncoderWithDescriptor:"];
+-	RgfxRenderPassDesc desc = {};
+-	std::vector<RgfxRenderPassColorAttachment> colors;
+-	uint32_t count = fillRenderPass(renderPassDescriptor, &desc, &colors);
+ 	RgfxRenderPassSamplePositions positions;
+ 	const bool programmed = fillSamplePositions(renderPassDescriptor, &positions);
  	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
  		return nil;
++	MTLRenderPassDescriptor *stores = nil;
++	if (rotate)
++		renderPassDescriptor = rgfxRotatedPrepare(self, renderPassDescriptor, &stores);
++	RgfxRenderPassDesc desc = {};
++	std::vector<RgfxRenderPassColorAttachment> colors;
++	uint32_t count = fillRenderPass(renderPassDescriptor, &desc, &colors);
  	noteRenderPassWrites(_encoder, renderPassDescriptor);
-+	rgfxRotatedNoteRenderPass(&_rotatedWrites, renderPassDescriptor);
  	RgfxRenderPassVisibility visibility;
  	const bool visible = fillVisibility(_encoder, renderPassDescriptor, &visibility);
- 	RgfxRenderPassRateMap rateMap;
-@@ -2281,6 +2286,7 @@ enum RgfxStage : unsigned {
+@@ -2157,6 +2169,8 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
+ 	                                                                           device:self.device];
+ 	[enc rgfxSetCommandBuffer:self];
+ 	[enc rgfxSetUploads:_uploads];
++	if (stores != nil)
++		enc.rgfxRotatedStores = stores;
+ 	[enc rgfxSetTileWidth:renderPassDescriptor.tileWidth height:renderPassDescriptor.tileHeight];
+ 	[enc rgfxSetBarrierSlot:[_queue rgfxTakeBarrierSlot] begin:YES];
+ 	return enc;
+@@ -2273,13 +2287,15 @@ - (void)rgfxEncodeVideoSession:(uint64_t)session
+     (MTLRenderPassDescriptor *)renderPassDescriptor
+ {
+ 	[self rgfxEndAtSecondEncoder:"parallelRenderCommandEncoderWithDescriptor:"];
+-	RgfxRenderPassDesc desc = {};
+-	std::vector<RgfxRenderPassColorAttachment> colors;
+-	uint32_t count = fillRenderPass(renderPassDescriptor, &desc, &colors);
+ 	RgfxRenderPassSamplePositions positions;
+ 	const bool programmed = fillSamplePositions(renderPassDescriptor, &positions);
  	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
  		return nil;
++	MTLRenderPassDescriptor *stores = nil;
++	renderPassDescriptor = rgfxRotatedPrepare(self, renderPassDescriptor, &stores);
++	RgfxRenderPassDesc desc = {};
++	std::vector<RgfxRenderPassColorAttachment> colors;
++	uint32_t count = fillRenderPass(renderPassDescriptor, &desc, &colors);
  	noteRenderPassWrites(_encoder, renderPassDescriptor);
-+	rgfxRotatedNoteRenderPass(&_rotatedWrites, renderPassDescriptor);
  	RgfxRenderPassVisibility visibility;
  	const bool visible = fillVisibility(_encoder, renderPassDescriptor, &visibility);
- 	RgfxRenderPassRateMap rateMap;
-@@ -2344,6 +2350,14 @@ enum RgfxStage : unsigned {
- 	// so whichever thread posts this buffer (rgfxPost, after _readyToPost's release) posts the
- 	// held first (RgfxSerializer::postHeldCreates, publishVia).
- 	std::atomic_thread_fence(std::memory_order_acquire);
-+	// The turned surface textures it drew into go into their surfaces as its last passes, before
-+	// anything of the commit (RgfxRotatedSurface.h); with an encoder open or a second commit the
-+	// checks below end the process first.
-+	if (_rotatedWrites != nil && !_committed && !_encoder->encoderOpen()) {
-+		NSArray *rotated = _rotatedWrites;
-+		_rotatedWrites = nil;
-+		rgfxRotatedEncode(self, rotated);
+@@ -2292,6 +2308,8 @@ - (void)rgfxEncodeVideoSession:(uint64_t)session
+ 	    [[RgfxParallelRenderCommandEncoder alloc] initWithEncoder:_encoder device:self.device];
+ 	[enc rgfxSetCommandBuffer:self];
+ 	[enc rgfxSetUploads:_uploads];
++	if (stores != nil)
++		enc.rgfxRotatedStores = stores;
+ 	[enc rgfxSetTileWidth:renderPassDescriptor.tileWidth height:renderPassDescriptor.tileHeight];
+ 	[enc rgfxSetPass:renderPassDescriptor];
+ 	[enc rgfxSetBarrierSlot:[_queue rgfxTakeBarrierSlot]];
+@@ -4255,6 +4273,11 @@ - (void)endEncoding
+ 	// What is left of its run of the inline bytes' chunk, for the buffer's next encoder.
+ 	if (_uploads != nullptr)
+ 		_uploads->release(_uploadCursor);
++	// Only an encoder of a whole pass has stores, never a parallel sub-encoder.
++	if (_rgfxRotatedStores != nil) {
++		rgfxRotatedStore((RgfxCmdBuffer *)_commandBufferHold, _rgfxRotatedStores);
++		_rgfxRotatedStores = nil;
 +	}
- 	// Its commit's time, where its stream carries the guest's times: on entry.
- 	if (_encoder->stampsGuestTimes())
- 		_encoder->noteCommitted(rgfxGuestClockNs());
+ 	// Last: the buffer may go with it, and its RgfxEncoder with it.
+ 	_commandBufferHold = nil;
+ }
+@@ -4373,6 +4396,8 @@ - (void)setVertexAmplificationCount:(NSUInteger)count
+ 
+ - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex
+ {
++	if (_rgfxRotatedStores != nil && colorAttachmentIndex < 8)
++		_rgfxRotatedStores.colorAttachments[colorAttachmentIndex].storeAction = storeAction;
+ 	_enc->renderSetColorStoreAction(static_cast<uint64_t>(storeAction), colorAttachmentIndex);
+ }
+ - (void)setDepthStoreAction:(MTLStoreAction)storeAction
+@@ -6981,6 +7006,10 @@ - (void)endEncoding
+ 		if (_barrier.fences[_barrier.slot] != 0)
+ 			_enc->renderUpdateFence(_barrier.fences[_barrier.slot], kRgfxBarrierRenderStages);
+ 		_enc->endEncoder();
++		if (_rgfxRotatedStores != nil) {
++			rgfxRotatedStore((RgfxCmdBuffer *)_commandBufferHold, _rgfxRotatedStores);
++			_rgfxRotatedStores = nil;
++		}
+ 	}
+ 	// Last: the buffer may go with it, and its RgfxEncoder with it.
+ 	_commandBufferHold = nil;
+@@ -6988,6 +7017,8 @@ - (void)endEncoding
+ 
+ - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex
+ {
++	if (_rgfxRotatedStores != nil && colorAttachmentIndex < 8)
++		_rgfxRotatedStores.colorAttachments[colorAttachmentIndex].storeAction = storeAction;
+ 	_enc->renderSetColorStoreAction(static_cast<uint64_t>(storeAction), colorAttachmentIndex);
+ }
+ - (void)setDepthStoreAction:(MTLStoreAction)storeAction
 diff --git a/guest/bundle/src/RgfxMetalDevice+Resources.mm b/guest/bundle/src/RgfxMetalDevice+Resources.mm
-index 8f8b89f5f38a5646f1224657f7e18780d2627bbd..8d671cd98656334425c20d0263b87cc0a19b380a 100644
+index 8f8b89f5f38a5646f1224657f7e18780d2627bbd..bfb25e25901ae7dc7e753588a464d9d314f9d837 100644
 --- a/guest/bundle/src/RgfxMetalDevice+Resources.mm
 +++ b/guest/bundle/src/RgfxMetalDevice+Resources.mm
 @@ -16,6 +16,7 @@
@@ -87,24 +189,23 @@ index 8f8b89f5f38a5646f1224657f7e18780d2627bbd..8d671cd98656334425c20d0263b87cc0
  #import "RgfxStateCache.h"
  #import "RgfxTexture.h"
  #import "RgfxUnsupported.h"
-@@ -330,6 +331,11 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
+@@ -330,6 +331,9 @@ @implementation RgfxMetalDevice (Resources)
  {
  	// A diagnostic of an ask for protection options; the make answers as without them.
  	rgfxNoteProtectionAsk(RgfxProtectionMake::surfaceTexture, descriptor);
-+	// A turned one (the window server's framebuffer in a landscape orientation) is drawn apart
-+	// and turned into the surface (RgfxRotatedSurface.h).
++	// A turned framebuffer makes both textures through the device, which counts each there.
 +	if (const NSUInteger rotation = rgfxDescriptorRotation(descriptor))
-+		return RgfxCounted(self, rgfxNewRotatedSurfaceTexture(self, descriptor, iosurface, plane,
-+		                                                      rotation));
++		return rgfxNewRotatedSurfaceTexture(self, descriptor, iosurface, plane, rotation);
  	// Where Metal ends the process, so does the bundle, sending nothing; else over this
  	// process's copy of the plane in the device region, synced with the surface's pages
  	// (RgfxIOSurface.h).
 diff --git a/guest/bundle/src/RgfxRotatedSurface.h b/guest/bundle/src/RgfxRotatedSurface.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..1f52eaa570a87e9c57be9994d4332aa1e8c12c4f
+index 0000000000000000000000000000000000000000..2ba29a2611d64be199ff30f7ef3c39bd3c25ae19
 --- /dev/null
 +++ b/guest/bundle/src/RgfxRotatedSurface.h
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,56 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 +/*
 + * RgfxRotatedSurface: textures over IOSurfaces that a descriptor's private `rotation` turns.
 + *
@@ -112,27 +213,18 @@ index 0000000000000000000000000000000000000000..1f52eaa570a87e9c57be9994d4332aa1
 + * orientation into the portrait framebuffer through a turned texture: in
 + * CA::OGL::MetalContext::get_surface it swaps the descriptor's width and height, sets
 + * framebufferOnly and `setRotation:3`, and asks newTextureWithDescriptor:iosurface:plane: for it
-+ * over the portrait surface (measured: QuartzCore of iOS 27.2.1, 24B156; seen opening a full-screen
-+ * landscape game). An Apple GPU writes such a texture's pixels turned into the surface, so the
-+ * display, which shows the surface as it lies, shows the frame upright. The host has no turned
-+ * texture, and the stride check a texture over a surface passes
-+ * (rgfxEndAtInvalidSurfaceTexture) ended backboardd at it, the descriptor's width being the
-+ * surface's height.
++ * over the portrait surface (measured: QuartzCore of iOS 27.2.1, 24B156, opening a landscape game).
 + *
-+ * Here the creator answers a texture of the descriptor's own shape that is no surface's
-+ * (Private), which every encoder draws into and reads as the client asks, and keeps beside it a
-+ * texture over the surface of the surface's shape. A command buffer that renders into the first
-+ * (a colour attachment of a render pass) draws it, turned, into the second as the last pass
-+ * before its commit, so the surface holds what an Apple GPU would have written by the time the
-+ * buffer completes, and the surface's writers and the kext's locks see that pass as any other
-+ * write (RgfxIOSurface.h). The pass is a full-screen triangle reading the texel each surface
-+ * pixel shows, compiled from source at the first such texture in the process, as the window
-+ * server compiles its own (CA_DISABLE_PRECOMPILED_PIPELINES).
++ * Measured on an Apple M4: the texture reports the descriptor's shape and rotation. A render
++ * pass draws in that shape. A fragment function reading the very same texture in the next pass
++ * sees the plane's dimensions and the turned pixels, as does a second texture over the plane,
++ * even in the same command buffer. A backdrop captured from the drawing texture would instead
++ * show a sideways, stretched piece of the frame.
 + *
-+ * Rotation n turns the contents by n quarter turns; 2 is a half turn. Writes other than render
-+ * attachments (blits into the texture, shader writes) are not carried to the surface.
-+ *
-+ * Our own ObjC++.
++ * Keep the ordinary surface texture for every binding, including its resource ID. Substitute a
++ * Private texture only for a colour attachment or resolve target. A Load draws the plane into it
++ * with the inverse turn, a Store or resolve draws it back before the next encoder. Both use the
++ * usual surface tracking (RgfxIOSurface.h). The host needs no rotation support.
 + */
 +
 +#ifndef RGFX_ROTATED_SURFACE_H_
@@ -146,42 +238,40 @@ index 0000000000000000000000000000000000000000..1f52eaa570a87e9c57be9994d4332aa1
 +/// The descriptor's private rotation, 0 where it has none.
 +NSUInteger rgfxDescriptorRotation(MTLTextureDescriptor *descriptor);
 +
-+/// The texture for `descriptor`, turned by `rotation` (1 to 3), over plane `plane` of `surface`:
-+/// one of the descriptor's shape that render passes draw into, with the texture over the surface
-+/// kept beside it. Nil, logged, where either texture is not made.
++/// The texture over the plane, with its drawing target. Nil where either could not be made.
 +id<MTLTexture> _Nullable rgfxNewRotatedSurfaceTexture(id<MTLDevice> device,
 +                                                      MTLTextureDescriptor *descriptor,
 +                                                      IOSurfaceRef surface, NSUInteger plane,
 +                                                      NSUInteger rotation);
 +
-+/// Adds to `*pending` (made at the first) each colour attachment of `pass` that is a turned
-+/// texture, once.
-+void rgfxRotatedNoteRenderPass(NSMutableArray *_Nullable __strong *_Nonnull pending,
-+                               MTLRenderPassDescriptor *pass);
++/// The turn itself must attach the physical texture directly.
++@protocol RgfxTurnBuffer <MTLCommandBuffer>
++- (nullable id<MTLRenderCommandEncoder>)rgfxRenderEncoder:(MTLRenderPassDescriptor *)pass
++                                            rotateTargets:(BOOL)rotate;
++@end
 +
-+/// Encodes into `buffer`, which has no encoder open, a pass per texture of `pending` that draws
-+/// it turned into its surface.
-+void rgfxRotatedEncode(id<MTLCommandBuffer> buffer, NSArray *pending);
++/// Returns `pass` unchanged unless it draws into a turned plane. Then returns a copy with the
++/// drawing targets substituted, encodes their loads and keeps the original attachments for stores.
++MTLRenderPassDescriptor *rgfxRotatedPrepare(id<RgfxTurnBuffer> buffer, MTLRenderPassDescriptor *pass,
++                                         MTLRenderPassDescriptor *_Nullable __strong *_Nonnull stores);
++
++/// After the whole pass, including every parallel sub-encoder, has ended.
++void rgfxRotatedStore(id<RgfxTurnBuffer> buffer, MTLRenderPassDescriptor *stores);
 +
 +NS_ASSUME_NONNULL_END
 +
 +#endif // RGFX_ROTATED_SURFACE_H_
 diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..a47c82f8e20a60e93d27a0dd83cd83d307318ebd
+index 0000000000000000000000000000000000000000..dbb784af21a41461dc8c00a9187b99eb1c35fa22
 --- /dev/null
 +++ b/guest/bundle/src/RgfxRotatedSurface.mm
-@@ -0,0 +1,214 @@
-+/*
-+ * RgfxRotatedSurface: textures over IOSurfaces that a descriptor's private `rotation` turns
-+ * (RgfxRotatedSurface.h).
-+ *
-+ * Our own ObjC++.
-+ */
+@@ -0,0 +1,224 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++// RgfxRotatedSurface: see RgfxRotatedSurface.h.
 +
 +#import "RgfxRotatedSurface.h"
-+
-+#import <objc/runtime.h>
++#import "RgfxTexture.h"
 +
 +#include <atomic>
 +#include <mutex>
@@ -197,17 +287,6 @@ index 0000000000000000000000000000000000000000..a47c82f8e20a60e93d27a0dd83cd83d3
 +- (void)setFramebufferOnly:(BOOL)framebufferOnly;
 +@end
 +
-+// What a turned texture keeps: the texture over its surface and the turn.
-+@interface RgfxRotatedSurfaceInfo : NSObject
-+@property(nonatomic, strong) id<MTLTexture> surfaceTexture;
-+@property(nonatomic) NSUInteger rotation;
-+@end
-+
-+@implementation RgfxRotatedSurfaceInfo
-+@end
-+
-+static char kRgfxRotatedKey;
-+
 +// Whether any turned texture was made in the process: until then a render pass looks at none of
 +// its attachments.
 +static std::atomic<bool> gRgfxRotatedMade{false};
@@ -219,11 +298,12 @@ index 0000000000000000000000000000000000000000..a47c82f8e20a60e93d27a0dd83cd83d3
 +	return [(id<RgfxRotatedDescriptor>)descriptor rotation] & 3;
 +}
 +
-+static RgfxRotatedSurfaceInfo *rotatedInfo(id<MTLTexture> texture)
++static RgfxTexture *turned(id<MTLTexture> texture)
 +{
-+	if (texture == nil)
++	if (![texture respondsToSelector:@selector(rgfxRotatedTarget)])
 +		return nil;
-+	return objc_getAssociatedObject(texture, &kRgfxRotatedKey);
++	RgfxTexture *t = (RgfxTexture *)texture;
++	return t.rgfxRotatedTarget != nil ? t : nil;
 +}
 +
 +id<MTLTexture> rgfxNewRotatedSurfaceTexture(id<MTLDevice> device, MTLTextureDescriptor *descriptor,
@@ -238,7 +318,9 @@ index 0000000000000000000000000000000000000000..a47c82f8e20a60e93d27a0dd83cd83d3
 +		onSurface.width = descriptor.height;
 +		onSurface.height = descriptor.width;
 +	}
-+	onSurface.usage |= MTLTextureUsageRenderTarget;
++	// A Load also reads this texture in the inverse pass.
++	if (onSurface.usage != MTLTextureUsageUnknown)
++		onSurface.usage |= MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
 +	id<MTLTexture> surfaceTexture = [device newTextureWithDescriptor:onSurface
 +	                                                       iosurface:surface
 +	                                                           plane:plane];
@@ -261,31 +343,15 @@ index 0000000000000000000000000000000000000000..a47c82f8e20a60e93d27a0dd83cd83d3
 +		            (unsigned long)descriptor.width, (unsigned long)descriptor.height);
 +		return nil;
 +	}
-+	RgfxRotatedSurfaceInfo *info = [RgfxRotatedSurfaceInfo new];
-+	info.surfaceTexture = surfaceTexture;
-+	info.rotation = rotation;
-+	objc_setAssociatedObject(texture, &kRgfxRotatedKey, info, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++	[(RgfxTexture *)surfaceTexture rgfxSetRotatedTarget:(RgfxTexture *)texture
++	                                          rotation:rotation
++	                                             usage:descriptor.usage];
 +	if (!gRgfxRotatedMade.exchange(true, std::memory_order_release))
 +		rgfxLogLine(@"RGFX: a turned texture over surface %u (rotation %lu, %lux%lu): drawn "
-+		            @"apart and turned into the surface at each commit that renders into it",
++		            @"apart and turned into the surface at the pass's store",
 +		            IOSurfaceGetID(surface), (unsigned long)rotation,
 +		            (unsigned long)descriptor.width, (unsigned long)descriptor.height);
-+	return texture;
-+}
-+
-+void rgfxRotatedNoteRenderPass(NSMutableArray *__strong *pending, MTLRenderPassDescriptor *pass)
-+{
-+	if (!gRgfxRotatedMade.load(std::memory_order_acquire) || pass == nil)
-+		return;
-+	for (NSUInteger i = 0; i < 8; i++) {
-+		id<MTLTexture> texture = pass.colorAttachments[i].texture;
-+		if (rotatedInfo(texture) == nil)
-+			continue;
-+		if (*pending == nil)
-+			*pending = [NSMutableArray array];
-+		if (![*pending containsObject:texture])
-+			[*pending addObject:texture];
-+	}
++	return surfaceTexture;
 +}
 +
 +// The turn's source: a full-screen triangle; each surface pixel reads the texel it shows.
@@ -360,29 +426,155 @@ index 0000000000000000000000000000000000000000..a47c82f8e20a60e93d27a0dd83cd83d3
 +	return state;
 +}
 +
-+void rgfxRotatedEncode(id<MTLCommandBuffer> buffer, NSArray *pending)
++static void turn(id<RgfxTurnBuffer> buffer, RgfxTexture *surface, bool load)
 +{
-+	for (id<MTLTexture> texture in pending) {
-+		RgfxRotatedSurfaceInfo *info = rotatedInfo(texture);
-+		id<MTLTexture> target = info.surfaceTexture;
-+		if (target == nil)
++	id<MTLTexture> drawn = surface.rgfxRotatedTarget;
++	id<MTLRenderPipelineState> state = turnPipeline(buffer.device, surface.pixelFormat);
++	if (state == nil)
++		return;
++	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
++	pass.colorAttachments[0].texture = load ? drawn : surface;
++	pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
++	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
++	id<MTLRenderCommandEncoder> encoder = [buffer rgfxRenderEncoder:pass rotateTargets:NO];
++	encoder.label = load ? @"RGFX load turned surface" : @"RGFX store turned surface";
++	[encoder setRenderPipelineState:state];
++	[encoder setFragmentTexture:load ? surface : drawn atIndex:0];
++	const uint32_t r = static_cast<uint32_t>(surface.rotation);
++	const uint32_t rotation = load ? 4 - r : r;
++	[encoder setFragmentBytes:&rotation length:sizeof rotation atIndex:0];
++	[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++	[encoder endEncoding];
++}
++
++MTLRenderPassDescriptor *rgfxRotatedPrepare(id<RgfxTurnBuffer> buffer, MTLRenderPassDescriptor *pass,
++                                         MTLRenderPassDescriptor *__strong *stores)
++{
++	if (!gRgfxRotatedMade.load(std::memory_order_acquire))
++		return pass;
++	MTLRenderPassDescriptor *draw = nil;
++	for (NSUInteger i = 0; i < 8; i++) {
++		MTLRenderPassColorAttachmentDescriptor *a = pass.colorAttachments[i];
++		RgfxTexture *colour = turned(a.texture), *resolve = turned(a.resolveTexture);
++		if (colour == nil && resolve == nil)
 +			continue;
-+		id<MTLRenderPipelineState> state = turnPipeline(buffer.device, target.pixelFormat);
-+		if (state == nil)
-+			continue;
-+		MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-+		pass.colorAttachments[0].texture = target;
-+		pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-+		pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-+		id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
-+		if (encoder == nil)
-+			continue;
-+		encoder.label = @"RGFX turn into surface";
-+		[encoder setRenderPipelineState:state];
-+		[encoder setFragmentTexture:texture atIndex:0];
-+		const uint32_t rotation = static_cast<uint32_t>(info.rotation);
-+		[encoder setFragmentBytes:&rotation length:sizeof rotation atIndex:0];
-+		[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-+		[encoder endEncoding];
++		if (draw == nil) {
++			draw = [pass copy];
++			*stores = [MTLRenderPassDescriptor renderPassDescriptor];
++		}
++		// Snapshot only these attachments. The client may reuse the descriptor immediately
++		// and may still choose the store action on the encoder.
++		MTLRenderPassColorAttachmentDescriptor *store = (*stores).colorAttachments[i];
++		store.texture = colour;
++		store.resolveTexture = resolve;
++		store.storeAction = a.storeAction;
++		if (colour != nil) {
++			if (a.loadAction == MTLLoadActionLoad)
++				turn(buffer, colour, true);
++			draw.colorAttachments[i].texture = colour.rgfxRotatedTarget;
++		}
++		if (resolve != nil)
++			draw.colorAttachments[i].resolveTexture = resolve.rgfxRotatedTarget;
++	}
++	return draw ?: pass;
++}
++
++void rgfxRotatedStore(id<RgfxTurnBuffer> buffer, MTLRenderPassDescriptor *stores)
++{
++	for (NSUInteger i = 0; i < 8; i++) {
++		MTLRenderPassColorAttachmentDescriptor *a = stores.colorAttachments[i];
++		const MTLStoreAction action = a.storeAction;
++		const bool both = action == MTLStoreActionStoreAndMultisampleResolve;
++		if (a.texture != nil && (action == MTLStoreActionStore || both))
++			turn(buffer, (RgfxTexture *)a.texture, false);
++		if (a.resolveTexture != nil && (action == MTLStoreActionMultisampleResolve || both))
++			turn(buffer, (RgfxTexture *)a.resolveTexture, false);
 +	}
 +}
+diff --git a/guest/bundle/src/RgfxTexture.h b/guest/bundle/src/RgfxTexture.h
+index 44eb95b8c3f0468bdd912d8373b6ce523cc73473..98956ee38bc5538cdbf5e86978997737b5b6fa4b 100644
+--- a/guest/bundle/src/RgfxTexture.h
++++ b/guest/bundle/src/RgfxTexture.h
+@@ -193,6 +193,14 @@ const RgfxTextureShareLink *_Nullable rgfxOfferedTextureShare(uint64_t kextFeatu
+ /// factory calls it on the texture it made; until then the texture answers Metal's defaults.
+ - (void)rgfxTakeDescriptor:(nullable MTLTextureDescriptor *)descriptor;
+ 
++/// A turned framebuffer and its views name the physical plane on the host. Only as render
++/// attachments do they name this other texture of the client's shape (RgfxRotatedSurface.h).
++@property(nonatomic, strong, readonly, nullable) RgfxTexture *rgfxRotatedTarget;
++- (NSUInteger)rotation;
++- (void)rgfxSetRotatedTarget:(RgfxTexture *)target
++                    rotation:(NSUInteger)rotation
++                       usage:(MTLTextureUsage)usage;
++
+ @end
+ 
+ /// Ends the process, with Metal's words, at a descriptor Metal's texture descriptor validation
+diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+index 702d2a170f4377ad39a44da3df568a8bba062cfe..b0b160bf4812227b19412cf631f9ed5df3987f86 100644
+--- a/guest/bundle/src/RgfxTexture.mm
++++ b/guest/bundle/src/RgfxTexture.mm
+@@ -1447,6 +1447,7 @@ @implementation RgfxTexture {
+ 	MTLTextureCompressionType _compressionType;
+ 	BOOL _framebufferOnly; // the descriptor's private framebufferOnly (RgfxMetalPrivate.h)
+ 	BOOL _isDrawable;      // the descriptor's private isDrawable (RgfxMetalPrivate.h)
++	uint8_t _rotation;     // quarter turns of a framebuffer over an IOSurface
+ 	uint64_t _number;      // uniqueIdentifier
+ 	// A shared texture's (sharedTextureWithDescriptor:, textureFromSharedHandle:): the kext's
+ 	// calls, borrowed from the device as the serializer is; its token, made at its first handle,
+@@ -2157,6 +2158,19 @@ - (MTLHazardTrackingMode)hazardTrackingMode
+ 		view->_allowGPUOptimizedContents = _allowGPUOptimizedContents;
+ 		view->_compressionType = _compressionType;
+ 		view->_framebufferOnly = _framebufferOnly;
++		// A view keeps the turn too (measured on the M4). Mirror its format and range on
++		// the drawing target, whose own views are ordinary unturned textures.
++		if (_rgfxRotatedTarget != nil) {
++			view->_rgfxRotatedTarget = (RgfxTexture *)[_rgfxRotatedTarget rgfxViewInFormat:format
++			                                                                         type:type
++			                                                                       levels:levels
++			                                                                       slices:slices
++			                                                                      swizzle:swizzle
++			                                                                        flags:flags];
++			if (view->_rgfxRotatedTarget == nil)
++				return nil;
++			view->_rotation = _rotation;
++		}
+ 	}
+ 	return view;
+ }
+@@ -2565,8 +2579,7 @@ - (NSUInteger)iosurfacePlane
+ 	return _parent != nil ? _parent.iosurfacePlane : 0;
+ }
+ 
+-// A CAMetalLayer's drawable answers the layer's framebufferOnly, which the layer sets on the
+-// texture's descriptor; any other texture NO.
++// Drawables and turned framebuffers answer the descriptor's framebufferOnly, as do their views.
+ - (BOOL)isFramebufferOnly
+ {
+ 	return _framebufferOnly;
+@@ -3002,11 +3015,22 @@ - (BOOL)isDrawable
+ 	return _isDrawable;
+ }
+ 
+-// The device's textures are shown unrotated: Metal answers 0 for every texture an app makes
+-// (private, shared, IOSurface and views).
++// The host texture already has the plane's physical shape and shader-read usage. Answer
++// the shape and usage the client asked for, keeping its resource ID and surface unchanged.
++- (void)rgfxSetRotatedTarget:(RgfxTexture *)target
++                    rotation:(NSUInteger)rotation
++                       usage:(MTLTextureUsage)usage
++{
++	_rgfxRotatedTarget = target;
++	_rotation = static_cast<uint8_t>(rotation);
++	_desc.width = static_cast<uint32_t>(target.width);
++	_desc.height = static_cast<uint32_t>(target.height);
++	_desc.usage = static_cast<uint32_t>(usage);
++}
++
+ - (NSUInteger)rotation
+ {
+-	return 0;
++	return _rotation;
+ }
+ 
+ // The CPU wrote the texture's memory. A mipmapped texture over a buffer (a tiled one, RgfxBuffer.mm)

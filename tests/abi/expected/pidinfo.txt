@@ -1,0 +1,14 @@
+bsdinfo: r=136 errno=0
+taskinfo: r=96 errno=0
+taskallinfo: r=232 errno=0
+taskallinfo is bsdinfo then taskinfo: 1
+taskallinfo names this process: 1
+taskallinfo names its parent: 1
+taskallinfo uid and gid: 1
+taskallinfo name as bsdinfo's: 1
+taskallinfo 64-bit: 1
+taskallinfo status as bsdinfo's: 1
+taskallinfo has a virtual size: 1
+taskallinfo has a resident size: 1
+taskallinfo, a byte short: r=0 errno=12
+end: reached

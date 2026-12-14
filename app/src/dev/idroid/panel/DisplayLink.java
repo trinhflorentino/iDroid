@@ -2,7 +2,11 @@
 
 package dev.idroid.panel;
 
+import android.os.Build;
+import android.view.Display;
 import android.view.Surface;
+import android.view.SurfaceControl;
+import android.view.SurfaceView;
 
 /**
  * The panel's pictures with no copy (app/jni/display.c, kernel/display_link.h): the buffers the
@@ -29,9 +33,22 @@ final class DisplayLink {
 
     /** The surface the layer lies on, or null when there is none. */
     static synchronized void surface(PanelView view, Surface surface) {
+        surface(view, view, surface);
+    }
+
+    /**
+     * The surface the layer lies on, drawn by target: the panel's own view, or another
+     * SurfaceView that shows the panel elsewhere (an external display). The panel view stays
+     * the owner either way; the layer's parent is the target's, so it lands on that display.
+     */
+    static synchronized void surface(PanelView view, SurfaceView target, Surface surface) {
         if (!LOADED || (surface == null && owner != view)) return;
         owner = surface == null ? null : view;
-        setSurface(surface);
+        // The canvas buffer can still be cropped to the cover screen after unfolding.
+        // Parent the GPU layer to the target view alongside the canvas, not inside that crop.
+        SurfaceControl parent = surface != null && target != null && Build.VERSION.SDK_INT >= 34
+                ? target.getSurfaceControl() : null;
+        setSurface(surface, parent != null && parent.isValid() ? parent : null);
     }
 
     /** The panel's rectangle on that surface, and whether the panel is on. */
@@ -58,6 +75,11 @@ final class DisplayLink {
         return LOADED ? frameSizeNative() : 0;
     }
 
+    /** Whether the layer currently has a committed frame shown on SurfaceFlinger. */
+    static synchronized boolean onScreen(PanelView view) {
+        return LOADED && view == owner && onScreenNative();
+    }
+
     /**
      * Called from the link's thread when the pictures' size is new (its first, or another);
      * the panel lays out again by it. The main thread's, where there is one to post to.
@@ -67,12 +89,37 @@ final class DisplayLink {
         if (view != null) view.post(view::layoutByFrameSize);
     }
 
+    /** Called when the layer's first frame transaction completes on SurfaceFlinger. */
+    private static void onLayerShown() {
+        PanelView view = owner;
+        if (view != null) view.post(view::onLayerShown);
+    }
+
     /** How many pictures a second the layer gets at most: what it asks the screen to refresh at. */
     static synchronized void frameRate(PanelView view, float hz) {
         if (view == owner) setFrameRate(hz);
     }
 
-    private static native void setSurface(Surface surface);
+    /** Renewed as the finger moves. Only wait for a commit when the two clocks match. */
+    static synchronized void drag(PanelView view, int guestHz) {
+        if (view != owner || Build.VERSION.SDK_INT < 31) return;
+        Display d = view.getDisplay();
+        float hz = d == null ? 0 : d.getRefreshRate();
+        setPacing(ScrollPacing.dragWaitNanos(guestHz, hz), ScrollPacing.STOPPED_MS * 1_000_000L, true);
+    }
+
+    /** No end-of-scroll event on the link. Cover the fast part after a flick. */
+    static synchronized void fling(PanelView view, boolean start) {
+        if (view != owner || Build.VERSION.SDK_INT < 31) return;
+        Display d = start ? view.getDisplay() : null;
+        // Use the screen's rate at lift, not the guest's (which can be higher).
+        long period = d == null ? 0 : Math.round(1e9 / Math.max(60, d.getRefreshRate()));
+        setPacing(period, 1_250_000_000L, false);
+    }
+
+    private static native void setPacing(long periodNanos, long durationNanos, boolean drag);
+
+    private static native void setSurface(Surface surface, SurfaceControl parent);
 
     private static native void setFrameRate(float hz);
 
@@ -81,6 +128,8 @@ final class DisplayLink {
     private static native long frameCount();
 
     private static native long frameSizeNative();
+
+    private static native boolean onScreenNative();
 
     private static native void setPanel(int left, int top, int width, int height, boolean on);
 

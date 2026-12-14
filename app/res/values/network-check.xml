@@ -1,0 +1,24 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="net_check">Network diagnostics</string>
+    <string name="net_check_detail">Check Android connectivity, guest DNS and HTTPS</string>
+    <string name="net_host">Android · %s</string>
+    <string name="net_validated">Internet verified</string>
+    <string name="net_unverified">Internet unverified</string>
+    <string name="net_unknown">Status unknown</string>
+    <string name="net_offline">No active network</string>
+    <string name="net_consent">Guest network not tested yet. Run a check inside %1$s? It will check the interface, resolve example.com and send an HTTPS HEAD request to https://example.com/ without cookies, credentials or files. The site can see your public IP address.</string>
+    <string name="net_run">Run check</string>
+    <string name="net_not_running">Guest not tested. Start the selected system and try again.</string>
+    <string name="net_unavailable">No guest result. Check that the guest is running the current version of the iDroid helper.</string>
+    <string name="net_in_progress">Checking %s…</string>
+    <string name="net_busy">A previous check is still running in %s. Try again later.</string>
+    <string name="net_previous">Previous check\n\n%s</string>
+    <string name="net_report">%1$s · example.com\nInterface (en0 IPv4) · %2$s\nDNS · %3$s\nHTTPS · %4$s</string>
+    <string name="net_ok">Passed</string>
+    <string name="net_failed">Failed</string>
+    <string name="net_timeout">Timed out</string>
+    <string name="net_skipped">Not tested</string>
+    <string name="net_http">Connected, server returned a non-2xx status</string>
+    <string name="net_tls">TLS or certificate error</string>
+</resources>

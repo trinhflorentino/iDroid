@@ -48,6 +48,8 @@ done
 [ -n "$IPA" ] || { usage >&2; exit 2; }
 [ -f "$IPA" ] || { echo "error: file not found: $IPA" >&2; exit 1; }
 
+python3 "$(dirname "$0")/ipa-preflight.py" "$IPA"
+
 if [ -z "$SERIAL" ]; then
   # Prefer USB-connected device, falling back to first ready device.
   SERIAL="$(adb devices -l | awk 'NR>1 && $2=="device" && /usb:/ {print $1; exit}')"
@@ -142,10 +144,13 @@ run_remote() {
   script="set -e; FILES=$files; HOME_DIR=\"\$FILES\"; if [ -f \"\$FILES/device\" ] && [ \"\$(tr -d '\\r\\n ' < \"\$FILES/device\")\" = iPad14,1 ]; then HOME_DIR=\"\$FILES/pad\"; fi; [ -d \"\$HOME_DIR/root\" ] || { echo error: iDroid root is not initialized yet >&2; exit 1; }; INBOX=\"\$HOME_DIR/root/private/var/mobile/Media/iDroidInbox\"; mkdir -p \"\$INBOX\"; ${chown_inbox}PART=\"\$INBOX/$ENTRY.part\"; trap 'rm -rf \"\$PART\"' EXIT; mkdir -p \"\$PART\"; tar -C \"\$PART\" -xf -; ${chown_part}mv \"\$PART\" \"\$INBOX/$ENTRY\"; trap - EXIT; if [ -p \"\$INBOX/.wake\" ]; then timeout 1 sh -c 'printf x > \"\$1\"' _ \"\$INBOX/.wake\" 2>/dev/null || true; fi"
   b64="$(printf '%s' "$script" | base64 | tr -d '\r\n')"
 
+  # macOS's tar stores each file's extended attributes (the com.apple.provenance an unzipped
+  # file gets) as an AppleDouble ._NAME beside it; the phone's tar unpacks those as files,
+  # and Payload/._NAME.app makes idroid-installd see two apps. COPYFILE_DISABLE leaves them out.
   if [ "$mode" = su ]; then
-    tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "su -c \"eval \\\"\\\$(echo $b64 | base64 -d)\\\"\""
+    COPYFILE_DISABLE=1 tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "su -c \"eval \\\"\\\$(echo $b64 | base64 -d)\\\"\""
   else
-    tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "run-as dev.idroid.panel sh -c 'eval \"\$(echo $b64 | base64 -d)\"'"
+    COPYFILE_DISABLE=1 tar -C "$TMP" -cf - Payload | adb -s "$SERIAL" shell "run-as dev.idroid.panel sh -c 'eval \"\$(echo $b64 | base64 -d)\"'"
   fi
 }
 

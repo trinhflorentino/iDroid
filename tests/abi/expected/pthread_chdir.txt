@@ -1,0 +1,18 @@
+main thread at the start: neither
+pthread_chdir: r=0 errno=0
+thread after pthread_chdir: a
+another thread meanwhile: neither
+child forked from it, another thread: a
+process chdir: r=0 errno=0
+thread after process chdir: a
+pthread_fchdir -1: r=0 errno=0
+thread after pthread_fchdir -1: b
+pthread_fchdir: r=0 errno=0
+thread after pthread_fchdir: a
+pthread_chdir to a file: r=-1 errno=20
+pthread_chdir to nothing: r=-1 errno=2
+pthread_fchdir bad fd: r=-1 errno=9
+pthread_fchdir to a file: r=-1 errno=20
+thread after the failures: a
+main thread at the end: b
+end: reached

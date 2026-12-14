@@ -8,10 +8,14 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.view.Display;
+import android.view.Surface;
+import android.view.WindowManager;
 
 /**
  * This phone's accelerometer, gyroscope and magnetometer as the iPhone's (kernel/hostlink.h):
@@ -32,6 +36,7 @@ final class MotionSensors implements SensorEventListener {
     private static final int FASTEST_US = 5000;
     private static final float G = SensorManager.GRAVITY_EARTH;
 
+    private final Context context;
     private final SensorManager manager;
     private final ContentResolver resolver;
     private final PanelLink link;
@@ -41,6 +46,7 @@ final class MotionSensors implements SensorEventListener {
     private final Handler handler;
 
     MotionSensors(Context context, PanelLink link) {
+        this.context = context;
         this.link = link;
         resolver = context.getContentResolver();
         manager = (SensorManager) context.getSystemService(Context.SENSOR_SERVICE);
@@ -99,16 +105,35 @@ final class MotionSensors implements SensorEventListener {
         thread.quitSafely();
     }
 
+    private int displayRotation() {
+        Display d = null;
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                d = context.getDisplay();
+            } catch (UnsupportedOperationException ignored) {
+                // Non-visual context; fall back to the default display below.
+            }
+        }
+        if (d == null) {
+            WindowManager wm = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
+            if (wm != null) d = wm.getDefaultDisplay();
+        }
+        return d != null ? d.getRotation() : Surface.ROTATION_0;
+    }
+
     @Override
     public void onSensorChanged(SensorEvent e) {
         float[] v = e.values;
         // Sensor events are stamped on elapsedRealtimeNanos' clock, the link's is the
         // monotonic one (System.nanoTime), which stops while the phone sleeps.
         long nanos = e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());
+        int rot = displayRotation();
+        float sx = MotionAxes.remapX(rot, v[0], v[1]);
+        float sy = MotionAxes.remapY(rot, v[0], v[1]);
         Sensor s = e.sensor;
-        if (s == sensors[ACCELEROMETER]) link.sensor(nanos, ACCELEROMETER, -v[0] / G, -v[1] / G, -v[2] / G);
-        else if (s == sensors[GYRO]) link.sensor(nanos, GYRO, v[0], v[1], v[2]);
-        else if (s == sensors[MAGNETOMETER]) link.sensor(nanos, MAGNETOMETER, v[0], v[1], v[2]);
+        if (s == sensors[ACCELEROMETER]) link.sensor(nanos, ACCELEROMETER, -sx / G, -sy / G, -v[2] / G);
+        else if (s == sensors[GYRO]) link.sensor(nanos, GYRO, sx, sy, v[2]);
+        else if (s == sensors[MAGNETOMETER]) link.sensor(nanos, MAGNETOMETER, sx, sy, v[2]);
     }
 
     @Override
@@ -124,6 +149,9 @@ final class MotionSensors implements SensorEventListener {
     private final SensorEventListener motion = new SensorEventListener() {
         @Override
         public void onSensorChanged(SensorEvent e) {
+            // Keep cached rate and userAcceleration in natural sensor coordinates and
+            // remap them with the same display rotation as the attitude when emitting,
+            // so a live display rotation never mixes two coordinate frames in one sample.
             if (e.sensor == rate) {
                 System.arraycopy(e.values, 0, lastRate, 0, 3);
                 rateTime = e.timestamp;
@@ -135,14 +163,20 @@ final class MotionSensors implements SensorEventListener {
                 accelerationTime = e.timestamp;
                 return;
             }
+            int rot = displayRotation();
             SensorManager.getQuaternionFromVector(quaternion, e.values);  // w, x, y, z
             float[] m = new float[10];
-            m[0] = quaternion[1];
-            m[1] = quaternion[2];
-            m[2] = quaternion[3];
-            m[3] = quaternion[0];
-            if (Math.abs(e.timestamp - rateTime) < 100_000_000L) System.arraycopy(lastRate, 0, m, 4, 3);
-            if (Math.abs(e.timestamp - accelerationTime) < 100_000_000L) System.arraycopy(lastAcceleration, 0, m, 7, 3);
+            MotionAxes.remapQuaternion(rot, quaternion, m);
+            if (Math.abs(e.timestamp - rateTime) < 100_000_000L) {
+                m[4] = MotionAxes.remapX(rot, lastRate[0], lastRate[1]);
+                m[5] = MotionAxes.remapY(rot, lastRate[0], lastRate[1]);
+                m[6] = lastRate[2];
+            }
+            if (Math.abs(e.timestamp - accelerationTime) < 100_000_000L) {
+                m[7] = MotionAxes.remapX(rot, lastAcceleration[0], lastAcceleration[1]);
+                m[8] = MotionAxes.remapY(rot, lastAcceleration[0], lastAcceleration[1]);
+                m[9] = lastAcceleration[2];
+            }
             link.deviceMotion(e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime()), m);
         }
 
@@ -151,7 +185,11 @@ final class MotionSensors implements SensorEventListener {
         }
     };
 
-    // Which way up, sent when it changes. iOS's numbers, as UIDeviceOrientation's: 1 portrait,
+    void refreshOrientation() {
+        handler.post(() -> reportOrientation = true);
+    }
+
+    // Which way up, sent on change or refresh. UIDeviceOrientation's numbers: 1 portrait,
     // 2 upside down, 3 landscape with the top to the left, 4 to the right, 5 face up, 6 face
     // down. Held up (gravity half or more in the screen's plane), the one whose way down is
     // nearest gravity's, kept until gravity is 60 degrees from it (15 past halfway to the next):
@@ -159,46 +197,20 @@ final class MotionSensors implements SensorEventListener {
     // or down. In between: what it was.
     private final Sensor gravity;
     private int held;  // what was sent last; 0: none since it was turned on
+    private boolean reportOrientation;
     private final SensorEventListener orientation = new SensorEventListener() {
         @Override
         public void onSensorChanged(SensorEvent e) {
             int now = Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 0
-                    ? 1 : fromGravity(e.values);
-            if (now == held) return;
+                    ? 1 : MotionAxes.fromGravity(e.values, G, displayRotation(), held);
+            if (now == 0 || (now == held && !reportOrientation)) return;
+            reportOrientation = false;
             held = now;
             link.sensor(e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime()), ORIENTATION, now, 0, 0);
-        }
-
-        private int fromGravity(float[] v) {
-            // iOS's acceleration, in g: gravity reads -1 along the way down.
-            float x = -v[0] / G, y = -v[1] / G, z = -v[2] / G;
-            float g = (float) Math.sqrt(x * x + y * y + z * z);
-            if (g < 0.8f || g > 1.2f) return held;  // moving, not held still
-            int now = held;
-            if (Math.hypot(x, y) > 0.5f * g) {
-                // Gravity's angle in the screen's plane: 0 portrait, 90 landscape to the right.
-                double angle = Math.toDegrees(Math.atan2(x, -y));
-                if (held < 1 || held > 4 || distance(angle, ANGLES[held]) > 60) {
-                    now = 1;
-                    for (int o = 2; o <= 4; ++o)
-                        if (distance(angle, ANGLES[o]) < distance(angle, ANGLES[now])) now = o;
-                }
-            } else if (Math.abs(z) > 0.9f * g) {
-                now = z < 0 ? 5 : 6;
-            }
-            return now;
         }
 
         @Override
         public void onAccuracyChanged(Sensor sensor, int accuracy) {
         }
     };
-
-    // Where gravity is in the screen's plane for portrait, upside down, landscape left, right.
-    private static final double[] ANGLES = {0, 0, 180, -90, 90};
-
-    private static double distance(double a, double b) {
-        double d = Math.abs(a - b) % 360;
-        return d > 180 ? 360 - d : d;
-    }
 }

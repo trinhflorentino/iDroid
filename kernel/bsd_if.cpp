@@ -20,6 +20,7 @@
 #include "path.h"
 #include "proc.h"
 #include "trap.h"
+#include "wifi.h"
 
 namespace idroid::trap {
 namespace {
@@ -28,8 +29,13 @@ namespace d = idroid::darwin;
 struct NetIfInfo {
   uint32_t addr = 0, mask = 0, gateway = 0;  // network byte order
   bool has_default = false;
-  int flags() const { return addr ? 0x8863 : 0x8822; }
 };
+
+int en0_flags(const NetIfInfo& info) {
+  bool up = info.addr != 0;
+  if (!up && wifi::enabled()) up = wifi::powered();
+  return up ? 0x8863 : 0x8822;
+}
 
 // Without a panel (shell and local targets), ask Linux for this route. A direct
 // route, e.g. a cellular link, need not have a gateway. Never guess one from the IP.
@@ -73,19 +79,26 @@ uint32_t gateway_to(uint32_t dest, uint32_t src, bool& routed) {
   return 0;
 }
 
-NetIfInfo net_if_info() {
-  NetIfInfo info;
-  // The same route as Network.framework's NECP path. No packet leaves the socket.
+// The same effective route as Network.framework's NECP path, including CLAT
+// and VPNs. The UDP connect sends no packet.
+uint32_t ipv4_source(uint32_t destination) {
   int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) return info;
+  if (fd < 0) return 0;
   sockaddr_in dest{}, src{};
   dest.sin_family = AF_INET;
   dest.sin_port = htons(80);
-  dest.sin_addr.s_addr = htonl(0xc0000201);
+  dest.sin_addr.s_addr = destination;
   socklen_t len = sizeof src;
-  if (!connect(fd, reinterpret_cast<sockaddr*>(&dest), sizeof dest) &&
-      !getsockname(fd, reinterpret_cast<sockaddr*>(&src), &len)) info.addr = src.sin_addr.s_addr;
+  bool ok = !connect(fd, reinterpret_cast<sockaddr*>(&dest), sizeof dest) &&
+            !getsockname(fd, reinterpret_cast<sockaddr*>(&src), &len);
   close(fd);
+  return ok ? src.sin_addr.s_addr : 0;
+}
+
+NetIfInfo net_if_info() {
+  NetIfInfo info;
+  const uint32_t dest = htonl(0xc0000201);
+  info.addr = ipv4_source(dest);
   if (!info.addr) return info;
 
   // The Android app receives LinkProperties for its default network. Match the
@@ -120,7 +133,7 @@ NetIfInfo net_if_info() {
     freeifaddrs(list);
   }
   if (!found) return {};
-  info.gateway = gateway_to(dest.sin_addr.s_addr, info.addr, info.has_default);
+  info.gateway = gateway_to(dest, info.addr, info.has_default);
   return info;
 }
 
@@ -143,6 +156,29 @@ void put_sin(uint8_t* dst, uint32_t ip) {
 
 // NET_RT_IFLIST (op == 3) and NET_RT_IFLIST2 (op == 6): Darwin arm64 interface
 // enumeration for getifaddrs(), if_nameindex(), mDNSResponder, and configd.
+void interface_stats(uint8_t* data, bool wide, bool loopback) {
+  auto& io = proc::transfers();
+  uint64_t ipkts = (loopback ? io.lo_packets_in : io.packets_in).load(std::memory_order_relaxed);
+  uint64_t opkts = (loopback ? io.lo_packets_out : io.packets_out).load(std::memory_order_relaxed);
+  uint64_t ibytes = (loopback ? io.lo_received : io.received).load(std::memory_order_relaxed);
+  uint64_t obytes = (loopback ? io.lo_sent : io.sent).load(std::memory_order_relaxed);
+  if (wide) {
+    memcpy(data + 24, &ipkts, 8);
+    memcpy(data + 40, &opkts, 8);
+    memcpy(data + 64, &ibytes, 8);
+    memcpy(data + 72, &obytes, 8);
+  } else {
+    uint32_t ip32 = static_cast<uint32_t>(ipkts);
+    uint32_t op32 = static_cast<uint32_t>(opkts);
+    uint32_t ib32 = static_cast<uint32_t>(ibytes);
+    uint32_t ob32 = static_cast<uint32_t>(obytes);
+    memcpy(data + 20, &ip32, 4);
+    memcpy(data + 28, &op32, 4);
+    memcpy(data + 40, &ib32, 4);
+    memcpy(data + 44, &ob32, 4);
+  }
+}
+
 Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   const NetIfInfo info = net_if_info();
@@ -176,6 +212,7 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
     id[3] = mac_len;                // ifi_addrlen
     id[4] = mac_len ? 14 : 0;       // ifi_hdrlen
     memcpy(id + 8, &mtu, 4);        // ifi_mtu
+    if (index == 1 || index == 4) interface_stats(id, v2, index == 1);
     // sockaddr_dl (AF_LINK = 18), padded to 24 bytes (divisible by both 4 and 8).
     uint8_t* sdl = m + hdr_len;
     size_t nlen = strlen(ifname);
@@ -214,7 +251,7 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
 
   append_if(1, "lo0", 0x18 /* IFT_LOOP */, 0x8049, 16384, nullptr, 0, true,
             htonl(0x7f000001u), htonl(0xff000000u), false);
-  append_if(4, "en0", 0x06 /* IFT_ETHER */, info.flags(), 1500, kEn0Mac, 6,
+  append_if(4, "en0", 0x06 /* IFT_ETHER */, en0_flags(info), 1500, kEn0Mac, 6,
             info.addr != 0, info.addr, info.mask, info.mask != UINT32_MAX);
 
   return read_blob(out.data(), out.size(), oldp, oldlenp);
@@ -284,7 +321,7 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
     uint8_t* p = dst.data() + base;
     const char* ifn = (idx == 1) ? "lo0" : "en0";
     memcpy(p, ifn, strlen(ifn));
-    uint32_t flags = (idx == 1) ? 0x8049u : static_cast<uint32_t>(info.flags());
+    uint32_t flags = (idx == 1) ? 0x8049u : static_cast<uint32_t>(en0_flags(info));
     memcpy(p + 20, &flags, 4);
     uint8_t* d = p + 52;
     d[0] = (idx == 1) ? 0x18 : 0x06;  // ifi_type (IFT_LOOP / IFT_ETHER)
@@ -292,6 +329,7 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
     d[4] = (idx == 1) ? 0 : 14;       // ifi_hdrlen
     uint32_t mtu = (idx == 1) ? 16384u : 1500u;
     memcpy(d + 8, &mtu, 4);
+    if (idx == 1 || idx == 4) interface_stats(d, true, idx == 1);
   };
   if (n == 6 && name[3] == 2 && name[5] == 1) {  // IFMIB_IFDATA, idx, IFDATA_GENERAL
     if (name[4] != 1 && name[4] != 4) return Sys::fail(d::ENOENT_);
@@ -309,6 +347,8 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
 }
 
 }  // namespace
+
+uint32_t net_ipv4_source() { return ipv4_source(htonl(0xc0000201)); }
 
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
   if (n == 6 && name[1] == 17 && name[2] == 0) {  // PF_ROUTE
@@ -401,6 +441,13 @@ Sys connection_info(int fd, uint64_t arg) {
   return Sys::ok();
 }
 
+bool net_en0_ipv4(uint32_t* addr, uint32_t* mask) {
+  NetIfInfo info = net_if_info();
+  if (addr) *addr = info.addr;
+  if (mask) *mask = info.mask;
+  return info.addr != 0;
+}
+
 bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
   if (cmd == 0xc0407398u) {
     *out = connection_info(fd, arg);
@@ -429,7 +476,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
   int32_t mtu = lo ? 16384 : 1500;
   switch (cmd) {
     case 0xc0206911u:  // SIOCGIFFLAGS
-      return answer(static_cast<int16_t>(lo ? 0x8049 : net_if_info().flags()));
+      return answer(static_cast<int16_t>(lo ? 0x8049 : en0_flags(net_if_info())));
     case 0xc0206922u: {  // SIOCGIFDSTADDR: Ethernet is not point-to-point
       if (!lo) { *out = Sys::fail(d::EADDRNOTAVAIL_); return true; }
       uint8_t sa[16];
@@ -479,8 +526,9 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     case 0xc020698au: return answer(lo || net_if_info().addr ? 100 : -2);  // SIOCGIFLINKQUALITYMETRIC
     case 0xc02069d9u: return answer(uint64_t{1});  // SIOCGIFGENERATIONID
     case 0xc02069a0u: return answer(uint32_t{0});  // SIOCGIFEXPENSIVE
-    case 0xc020699fu: {  // SIOCGIFTYPE: IFT, family, subfamily (ANY)
-      uint32_t kind[] = {lo ? 24u : 6u, lo ? 1u : 2u, 0};
+    case 0xc020699fu: {  // SIOCGIFTYPE: IFT, family, subfamily (WIFI=3 when Wi-Fi bridge enabled)
+      uint32_t sub = (!lo && wifi::enabled()) ? 3u : 0u;
+      uint32_t kind[] = {lo ? 24u : 6u, lo ? 1u : 2u, sub};
       return answer(kind);
     }
     // The functional classification is the one Network.framework already gets
@@ -495,12 +543,12 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
         *out = Sys::fail(d::EFAULT_);
         return true;
       }
-      constexpr int32_t media = 0x20;  // IFM_ETHER | IFM_AUTO
+      const int32_t media = wifi::enabled() ? 0x80 : 0x20;  // IFM_IEEE80211 / IFM_ETHER | IFM_AUTO
       if (count > 0 && list && !copy_out(list, &media, sizeof media)) {
         *out = Sys::fail(d::EFAULT_);
         return true;
       }
-      bool up = net_if_info().addr != 0;
+      bool up = net_if_info().addr != 0 || (wifi::enabled() && wifi::associated());
       int32_t result[] = {media, 0, up ? 3 : 1, up ? media : 0, 1};
       return answer(result);
     }

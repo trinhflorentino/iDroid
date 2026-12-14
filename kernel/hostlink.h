@@ -18,14 +18,17 @@
 // Client to server, 20 bytes each but 'IDDM':
 //   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
 //     f32 y (0..1 across the panel, origin top left);
+//   a relative trackpad contact: 'IDTP', same fields as 'IDTC', normalized across the trackpad;
 //   when the touch changes and sensor samples that follow happened: u32 'IDTM', u64
 //     nanoseconds of the host's monotonic clock (CLOCK_MONOTONIC, which Android's input
 //     events are stamped with), u64 0. A screen gives a frame's samples all at once:
 //     without their times iOS sees them bunched, and a finger's speed is taken from the
 //     times. 0, and a client that never says: each happened when it arrived;
 //   a button change: u32 'IDKY', u32 HID usage page, u32 usage, u32 down, u32 0;
-//   a wheel's turn: u32 'IDCR', f32 how far (a watch's Digital Crown: positive scrolls
-//     down, in the units of a scroll event, about a point each), then zeros;
+//   a pointer event: u32 'IDPT', u32 buttons (1 left, 2 right, 4 middle), u32 flags (bit 0:
+//     absolute 0..1 across panel, 0: relative panel pixels), f32 x, f32 y;
+//   a wheel's turn: u32 'IDCR', f32 dy (positive scrolls up/down per device), f32 dx, then
+//     zeros;
 //   a motion sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR'), f32 x, f32 y, f32 z, in
 //     iOS's terms: the device's axes (x to the right, y to the top of the screen, z out of
 //     it), and g (the phone lying face up reads z -1), radians a second (counterclockwise
@@ -83,12 +86,12 @@ enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMot
 inline constexpr int kSensors = 5;
 
 struct Input {
-  enum Kind : uint32_t { kTouch, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion } kind;
+  enum Kind : uint32_t { kTouch, kTrackpad, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor
-  float x, y, z;  // touch: x, y; wheel: y, how far; sensor: x, y, z
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; pointer: buttons, flags
+  float x, y, z;  // touch: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z
   float motion[10];  // device motion: attitude x, y, z, w, rotation rate, user acceleration
-  uint64_t time_ns;  // touch, sensor, device motion: when, on the host's monotonic clock (0: now)
+  uint64_t time_ns;  // touch, pointer, sensor, device motion: when, on the host's monotonic clock (0: now)
 };
 using InputSink = void (*)(const Input&);
 
@@ -109,6 +112,12 @@ bool serve_torch(const char* path);
 void torch_before_fork();
 void torch_after_fork(bool child);
 
+// Serves the Wi-Fi link from the first process. Live Wi-Fi state goes to kernel/wifi.h.
+bool serve_wifi(const char* path);
+void serve_wifi_client(int fd);
+void wifi_before_fork();
+void wifi_after_fork(bool child);
+
 // Internal poll-loop state for the torch link (exposed for host unit testing).
 struct TorchSession {
   int ls = -1;
@@ -118,6 +127,7 @@ struct TorchSession {
   int client = -1;
   int owner_pidfd = -1;
   int32_t watched_pid = 0;
+  bool allow_pidfd = true;  // cleared once the host reports ENOSYS
   uint8_t rec[16] = {};
   size_t have = 0;
   uint32_t sent_cmd_gen = 0;

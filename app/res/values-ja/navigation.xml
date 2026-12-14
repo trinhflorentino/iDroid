@@ -1,0 +1,22 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="nav_wifi">Wi-Fi 設定</string>
+    <string name="nav_location">位置情報設定</string>
+    <string name="nav_switch">システム切り替え</string>
+    <string name="nav_restart">長押しで iOS を再起動</string>
+    <string name="nav_unavailable">ショートカットを利用できません</string>
+    <string name="nav_control">コントロールセンター</string>
+    <string name="nav_offline">オフライン</string>
+    <string name="nav_mobile">モバイル通信</string>
+    <string name="nav_ethernet">イーサネット</string>
+    <string name="nav_network">ネットワーク</string>
+    <string name="nav_online">オンライン</string>
+    <string name="nav_limited">未検証</string>
+    <string name="nav_enable_assist">iOS の AssistiveTouch を有効にする</string>
+    <string name="nav_control_hint">タップでコントロールセンター、長押しで通知センター</string>
+    <string name="nav_title">ゲストクイックアクション</string>
+    <string name="nav_detail">AssistiveTouch、Wi-Fi、位置情報、ゲスト操作</string>
+    <string name="nav_button">フローティングクイックアクションボタン</string>
+    <string name="nav_button_detail">タップでクイックアクションを開きます。ドラッグでボタンを移動できます。</string>
+    <string name="nav_confirm_restart">実行中の iOS ゲストを再起動しますか？</string>
+</resources>

@@ -32,6 +32,8 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
+// Does not return on a thread of a process that another of its threads is ending.
+void stay_if_ending();
 
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);
@@ -41,6 +43,23 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a);
 trap::Sys getppid();
 // The guest path of a process's executable (false: no such process).
 bool path_of(int32_t pid, char* out, size_t cap);
+// The file a process's executable was mapped from at exec. XNU ties a process's code
+// signature to that file (its vnode), not to whatever its path names later: an app
+// reinstalled while it runs keeps the old build's signature until it exits. The process
+// holds a host descriptor on the file (fd, in host process host_pid; -1: none), so another
+// process can still read it once the path names another file. ino 0: not known (the
+// process has not entered an image yet).
+struct ExecImage {
+  uint64_t dev, ino, size;
+  int64_t mtime_ns;
+  int32_t host_pid;
+  int32_t fd;
+};
+// The guest path and the image of a process's executable (false: no such process).
+bool image_of(int32_t pid, char* path, size_t cap, ExecImage* out);
+// Whether fd is the descriptor this process holds on its executable: the guest's close,
+// dup2 and spawn file actions leave it alone.
+bool is_image_fd(int fd);
 int32_t ppid_of(int32_t pid);
 // Default process group for launchd (pid 1).
 inline constexpr int32_t kProcessGroup = 1;
@@ -60,11 +79,37 @@ void reap_auto_reaped_children();  // reap zombies when guest sets SIGCHLD SIG_I
 bool take_child_exited();          // lock-free check-and-clear of child-exited flag for self
 // The guest's memorystatus level under host memory pressure (see proc.cpp: shed_under_pressure).
 int32_t memorystatus_level();
+bool host_mem_available_bytes(uint64_t* out);
+// True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
+bool is_protected_daemon(const char* path);
 // Finds children of this process that died without saying so (see proc.cpp). Returns
 // whether it has children that run.
 bool poll_children();
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
+inline constexpr int kMaxProcs = 512;
+// Snapshot the live guest PIDs for proc_listpids(PROC_ALL_PIDS).
+int guest_pids(int32_t (&out)[kMaxProcs]);
+
+struct Transfers {
+  std::atomic<uint64_t> reads, writes, read_bytes, written_bytes;
+  std::atomic<uint64_t> received, sent, packets_in, packets_out;
+  std::atomic<uint64_t> lo_received, lo_sent, lo_packets_in, lo_packets_out;
+};
+Transfers& transfers();
+
+// Record a guest TCP/UDP socket transfer for interface counters (en0 vs lo0) and per-process stats.
+void record_net(bool tcp, bool send, bool loopback, uint64_t bytes, uint64_t packets);
+
+struct NetSnapshot {
+  int32_t pid;
+  uint32_t uid;
+  char comm[17];
+  uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
+  uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
+};
+int snapshot_net(NetSnapshot* out, int max_out);
+uint64_t start_abstime_of(int32_t pid);
 
 // This process's credentials (XNU keeps them per process, across fork and exec).
 struct Cred {
@@ -79,9 +124,12 @@ inline constexpr uint32_t kAuthIdNone = UINT32_MAX - 100;  // Darwin KAUTH_UID_N
 int assume_identity(uint32_t uid, uint32_t gid);
 // Whether the calling thread acts as an identity it assumed (settid), not as its process.
 bool assumed_identity();
-// --guest-env KEY=VALUE: added to the environment of every program spawned or exec'd
-// (debugging: OS_ACTIVITY_DT_MODE=1 sends os_log to stderr, which the trap log shows).
+// --guest-env KEY=VALUE: added to the environment of every program spawned or exec'd that
+// --only names (debugging: OS_ACTIVITY_DT_MODE=1 sends os_log to stderr, which the trap log
+// shows); --system-env KEY=VALUE: added to every program's, whatever --only names (what the
+// system needs to run, such as the GPU's settings). g_guest_env_all marks the second kind.
 extern const char* g_guest_env[16];
+extern bool g_guest_env_all[16];
 extern int g_nguest_env;
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.
@@ -104,6 +152,9 @@ bool sandboxed(int32_t pid);
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
+// A targeted sandbox container extension takes effect only when the recipient consumes it.
+void issue_container(int32_t pid, const char* path);
+void consume_container(const char* path);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
 // What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).

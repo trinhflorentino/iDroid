@@ -1,0 +1,41 @@
+a ledger-tagged entry: made
+tagged, tag default: kr=0
+tagged, tag media: kr=0
+tagged, tag graphics: kr=0
+tagged, tag max: kr=0
+tagged, tag unchanged: kr=0
+tagged, tag none: kr=4
+tagged, tag network: kr=8
+tagged, tag past max: kr=4
+tagged, tag -2: kr=4
+tagged, flag no footprint: kr=8
+tagged, flag no footprint for debug: kr=8
+tagged, tag past max, flag no footprint: kr=8
+tagged, flag from kernel: kr=4
+tagged, flag high bit: kr=4
+tagged, owner none: kr=0
+an identity token: kr=0
+tagged, owner this task's identity token: kr=0
+tagged, owner a port that is no task: kr=0
+another task's identity token: got
+tagged, owner another task's identity token: kr=8
+tagged, owner another task's identity token, tag past max: kr=8
+a purgeable entry: made
+purgeable, tag media: kr=0
+purgeable, tag none: kr=0
+an entry of an object of its own: made
+plain, tag media: kr=4
+a region's entries: made
+region, tag media: kr=4
+region asked ledger-tagged, tag media: kr=4
+a sub-entry of the tagged entry: kr=0
+sub-entry of tagged, tag media: kr=4
+a mapping of a tagged entry: kr=0
+a region over a whole tagged mapping: made
+region over a whole tagged mapping, tag media: kr=0
+a region over half a tagged mapping: made
+region over half a tagged mapping, tag media: kr=4
+entry this task: kr=4
+entry this task, flag no footprint: kr=8
+entry none: kr=0x10000003
+end: reached

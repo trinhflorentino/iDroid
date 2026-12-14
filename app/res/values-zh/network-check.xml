@@ -1,0 +1,24 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="net_check">网络诊断</string>
+    <string name="net_check_detail">检查安卓联网状态、客体 DNS 和 HTTPS</string>
+    <string name="net_host">安卓 · %s</string>
+    <string name="net_validated">已验证互联网连接</string>
+    <string name="net_unverified">尚未验证互联网连接</string>
+    <string name="net_unknown">网络状态未知</string>
+    <string name="net_offline">无可用网络</string>
+    <string name="net_consent">客体网络尚未测试。要在 %1$s 内运行诊断吗？将检查网络接口、解析 example.com，并向 https://example.com/ 发送 HTTPS HEAD 请求。请求不携带 Cookie、凭据或文件，网站可看到你的公网 IP 地址。</string>
+    <string name="net_run">开始诊断</string>
+    <string name="net_not_running">客体网络未测试，请启动所选系统后重试。</string>
+    <string name="net_unavailable">未收到客体诊断结果，请确认系统已启动并正在运行新版 iDroid 辅助服务。</string>
+    <string name="net_in_progress">正在检查 %s 的网络…</string>
+    <string name="net_busy">%s 内的上一次诊断仍在运行，请稍后重试。</string>
+    <string name="net_previous">上一次的诊断结果\n\n%s</string>
+    <string name="net_report">%1$s · example.com\n网络接口（en0 IPv4）· %2$s\nDNS · %3$s\nHTTPS · %4$s</string>
+    <string name="net_ok">通过</string>
+    <string name="net_failed">失败</string>
+    <string name="net_timeout">超时</string>
+    <string name="net_skipped">未测试</string>
+    <string name="net_http">已连接，服务器返回非 2xx 状态码</string>
+    <string name="net_tls">TLS 或证书错误</string>
+</resources>

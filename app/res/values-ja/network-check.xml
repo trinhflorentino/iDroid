@@ -1,0 +1,24 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="net_check">ネットワーク診断</string>
+    <string name="net_check_detail">Android の接続状況、ゲストの DNS および HTTPS を確認</string>
+    <string name="net_host">Android · %s</string>
+    <string name="net_validated">インターネット接続確認済み</string>
+    <string name="net_unverified">インターネット接続未確認</string>
+    <string name="net_unknown">状態不明</string>
+    <string name="net_offline">有効なネットワークなし</string>
+    <string name="net_consent">ゲストのネットワークはまだテストされていません。%1$s 内でチェックを実行しますか？ インターフェースの確認、example.com の名前解決、および Cookie・認証情報・ファイルを含まない https://example.com/ への HTTPS HEAD リクエストを送信します。接続先サイトにはあなたのパブリック IP アドレスが見えます。</string>
+    <string name="net_run">診断を実行</string>
+    <string name="net_not_running">ゲストは未テストです。選択中のシステムを起動してから再試行してください。</string>
+    <string name="net_unavailable">ゲストから結果を取得できませんでした。ゲスト側で最新版の iDroid ヘルパーが動作しているか確認してください。</string>
+    <string name="net_in_progress">%s を診断中…</string>
+    <string name="net_busy">%s で前回の診断がまだ実行中です。しばらくしてから再試行してください。</string>
+    <string name="net_previous">前回の診断\n\n%s</string>
+    <string name="net_report">%1$s · example.com\nインターフェース (en0 IPv4) · %2$s\nDNS · %3$s\nHTTPS · %4$s</string>
+    <string name="net_ok">成功</string>
+    <string name="net_failed">失敗</string>
+    <string name="net_timeout">タイムアウト</string>
+    <string name="net_skipped">未実行</string>
+    <string name="net_http">接続できましたが、サーバーが 2xx 以外のステータスを返しました</string>
+    <string name="net_tls">TLS または証明書エラー</string>
+</resources>

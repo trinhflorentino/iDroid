@@ -5,8 +5,9 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 
-	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 )
 
 // Reader authenticates cluster metadata and decrypts only requested AEA segments.
@@ -22,16 +23,18 @@ type Reader struct {
 	segments []decryptSegment
 
 	mu       sync.Mutex
-	cache    *lru.Cache[int, []byte]
+	cache    *simplelru.LRU[int, *pending]
+	capacity int
 	inflight map[int]*pending
 	decoders sync.Pool
 }
 
 // pending is a segment one reader is decrypting; the others wait for done.
 type pending struct {
-	done chan struct{}
-	data []byte
-	err  error
+	done    chan struct{}
+	data    []byte
+	err     error
+	readers atomic.Int32 // includes callers waiting for done
 }
 
 func (r *Reader) Size() int64 { return int64(r.root.FileSize) }
@@ -60,7 +63,8 @@ func NewReader(source io.ReaderAt, size int64, key []byte, cacheBytes int) (*Rea
 	}
 	r := &Reader{source: source, root: root, inflight: map[int]*pending{}}
 	r.decoders.New = func() any { return new(segmentDecoder) }
-	r.cache, err = lru.New[int, []byte](max(1, cacheBytes/int(root.SegmentSize)))
+	r.capacity = max(1, cacheBytes/int(root.SegmentSize))
+	r.cache, err = simplelru.NewLRU[int, *pending](r.capacity, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -76,38 +80,53 @@ func NewReader(source io.ReaderAt, size int64, key []byte, cacheBytes int) (*Rea
 	return r, nil
 }
 
-// segment returns the plaintext of segment index, decrypting it if no one has.
-func (r *Reader) segment(index int) ([]byte, error) {
+// segment pins the plaintext until ReadAt has copied what it needs. Each pin is
+// acquired under mu so an evicted buffer with no readers can safely be reused.
+func (r *Reader) segment(index int) *pending {
 	r.mu.Lock()
-	if data, ok := r.cache.Get(index); ok {
+	if p, ok := r.cache.Get(index); ok {
+		p.readers.Add(1)
 		r.mu.Unlock()
-		return data, nil
+		return p
 	}
 	if p, ok := r.inflight[index]; ok {
+		p.readers.Add(1)
 		r.mu.Unlock()
 		<-p.done
-		return p.data, p.err
+		return p
 	}
 	p := &pending{done: make(chan struct{})}
+	p.readers.Store(1)
 	r.inflight[index] = p
 	r.mu.Unlock()
 
 	d := r.decoders.Get().(*segmentDecoder)
-	decoded, err := d.decrypt(r.source, r.segments[index], r.root.Compression, r.root.Checksum)
-	if err == nil {
-		p.data = append([]byte(nil), decoded...)
-	}
-	p.err = err
-	r.decoders.Put(d)
+	job := r.segments[index]
+	p.data, p.err = d.decrypt(r.source, job, r.root.Compression, r.root.Checksum)
 
 	r.mu.Lock()
-	if err == nil {
-		r.cache.Add(index, p.data)
+	if p.err == nil {
+		// Give the decoder's output buffer to the cache instead of copying
+		// a whole segment. Stored segments were decrypted in the input buffer.
+		var spare []byte
+		if r.cache.Len() == r.capacity {
+			_, old, _ := r.cache.RemoveOldest()
+			if old.readers.Load() == 0 {
+				spare = old.data
+			}
+		}
+		if job.header.CompressedSize == job.header.DecompressedSize {
+			d.data = spare
+		} else {
+			d.decoded = spare
+		}
+		r.cache.Add(index, p)
 	}
 	delete(r.inflight, index)
 	r.mu.Unlock()
 	close(p.done)
-	return p.data, err
+	r.decoders.Put(d)
+	return p
 }
 
 func (r *Reader) ReadAt(p []byte, off int64) (int, error) {
@@ -117,11 +136,13 @@ func (r *Reader) ReadAt(p []byte, off int64) (int, error) {
 	n := 0
 	for n < len(p) && off < r.Size() {
 		index := int(off / int64(r.root.SegmentSize))
-		data, err := r.segment(index)
-		if err != nil {
-			return n, err
+		part := r.segment(index)
+		if part.err != nil {
+			part.readers.Add(-1)
+			return n, part.err
 		}
-		count := copy(p[n:], data[off-r.segments[index].output:])
+		count := copy(p[n:], part.data[off-r.segments[index].output:])
+		part.readers.Add(-1)
 		n += count
 		off += int64(count)
 	}

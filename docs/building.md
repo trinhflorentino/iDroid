@@ -6,10 +6,12 @@ How to build iDroid from source, package the Android APK, deploy from a computer
 ## Build requirements
 
 - **macOS with Xcode:** the iOS SDK builds the components that run inside iOS
-  (`guest/audio`, `guest/dns`, `guest/installer`, `tests/guest`, and the Metal bundle).
+  (`guest/audio`, `guest/camera`, `guest/clipboard`, `guest/dns`, `guest/installer`, `tests/guest`, and the Metal bundle).
 - **Android SDK & NDK:** Android SDK (platform 36, build-tools) and NDK 29.
 - **Build tools:** CMake, Ninja, a JDK, Go (see `tools/fwprep/go.mod`), and Python 3
   ([`uv`](https://github.com/astral-sh/uv) for `fw/isa_census.py`).
+- **Firmware preparation:** `patch` and zlib headers (`patch zlib1g-dev` on Debian
+  and Ubuntu). Xcode and the Android NDK ship zlib for their respective targets.
 - **Device communication:** `adb`.
 - **Hardware rendering (optional):** Rust via `rustup` (nightly toolchain pinned by
   `reims-vgpu` with target `aarch64-linux-android`). See [gpu/README.md](../gpu/README.md)
@@ -97,6 +99,17 @@ git-ignored `work/` directory:
 | `work/rootfs/` | The unpacked root filesystem | `scripts/demo.sh` (when staging a root) |
 
 ### Inspecting IPSW images with `fwprep`
+
+Use `scripts/build-fwprep.sh` for the host and Android builds. Both builds and the
+Docker image use `tools/fwprep/with-apfs.sh` to apply `go-apfs.patch` to a temporary
+copy of the module pinned in `go.mod`. This keeps the Go module cache intact.
+Plain `go build` uses the upstream reader. To test the optimized reader locally,
+run these commands in `tools/fwprep`.
+
+```sh
+./with-apfs.sh test ./...
+./with-apfs.sh test -run '^TestReader' github.com/blacktop/go-apfs
+```
 
 `build/host/fwprep` (built by `scripts/build-fwprep.sh host`) can inspect and unpack AEA
 archives and APFS images directly on macOS ([`ipsw`](https://github.com/blacktop/ipsw) works

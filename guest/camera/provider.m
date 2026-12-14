@@ -73,6 +73,11 @@ struct StreamState {
   bool hasStillOutput;
   int width, height;
   bool front;
+  /* The kernel device the stream opens (its byte to the app: 5 back, 6 ultra wide, 7 front),
+     the Fig port type and the profile's uniqueName (fwprep's iDroidStream, iDroidPortType). */
+  const char *device;
+  CFStringRef port;
+  CFStringRef unique;
   int control; /* fd + 1 while active, zero-initialized by Core Media */
   int torchFd; /* /dev/idroid-torch fd + 1 while active */
   float torchLevel;
@@ -327,8 +332,8 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
 
     @"SupportedColorSpaces" : @[ @0 ],
     @"FormatIndex" : @0,
-    @"PortType" : state->front ? @"PortTypeFront" : @"PortTypeBack",
-    @"UniqueID" : state->front ? @"Front Camera" : @"Back Camera"
+    @"PortType" : (NSString *)state->port,
+    @"UniqueID" : (NSString *)state->unique
   };
   if (CFEqual(k, CFSTR("TorchLevel"))) {
     if (!torch_host_has_flash(state)) return -12784;
@@ -508,7 +513,7 @@ static bool supported_size(struct FrameSize size) {
          (uint64_t)size.width * size.height <= 4096 * 3072;
 }
 
-static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, bool front) {
+static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, CFStringRef port) {
   struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
   uint8_t *buf = NULL;
   int count = 0;
@@ -561,7 +566,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, b
                                 kCVImageBufferYCbCrMatrix_ITU_R_601_4,
                                 kCVAttachmentMode_ShouldPropagate);
           CVBufferSetAttachment(pixel, CFSTR("MetadataDictionary"),
-                                (CFTypeRef) @{@"PortType" : front ? @"PortTypeFront" : @"PortTypeBack"},
+                                (CFTypeRef) @{@"PortType" : (NSString *)port},
                                 kCVAttachmentMode_ShouldPropagate);
           emit(pixel, pts);
           if (output == outputs.firstObject)
@@ -629,12 +634,12 @@ static int start_stream(CFTypeRef stream) {
     pthread_mutex_unlock(&state->lock);
     return -12780;
   }
-  bool front = state->front;
+  CFStringRef port = state->port;
+  const char *device = state->device;
   uint64_t expectedSession = state->session;
   pthread_mutex_unlock(&state->lock);
 
-  int fd = open(front ? "/dev/idroid-camera-front-stream" : "/dev/idroid-camera-stream",
-                O_RDWR | O_CLOEXEC);
+  int fd = open(device, O_RDWR | O_CLOEXEC);
   if (fd < 0) {
     perror("camera-provider open");
     return -12780;
@@ -671,7 +676,7 @@ static int start_stream(CFTypeRef stream) {
   pthread_mutex_unlock(&state->lock);
   dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
                  ^{
-                   pump(stream, fd, session, outputs, front);
+                   pump(stream, fd, session, outputs, port);
                  });
   return 0;
 }
@@ -681,6 +686,9 @@ static void stream_dispose(CFTypeRef o) {
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
   [state->properties release];
   state->properties = nil;
+  if (state->port) CFRelease(state->port);
+  if (state->unique) CFRelease(state->unique);
+  state->port = state->unique = NULL;
   if (state->lockInit) {
     pthread_cond_destroy(&state->done);
     pthread_mutex_destroy(&state->lock);
@@ -742,8 +750,19 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
   NSArray *devices = profile[@"AVCaptureDevices"];
   for (NSDictionary *device in devices) {
     NSString *name = device[@"uniqueName"];
-    BOOL front = [name isEqualToString:@"Front Camera"];
-    if (!front && ![name isEqualToString:@"Back Camera"]) continue;
+    if (![name isKindOfClass:[NSString class]]) continue;
+    // fwprep names each prepared device's stream; a profile prepared before it did, by name.
+    int kind = [device[@"iDroidStream"] intValue];
+    if (!kind && [name isEqualToString:@"Front Camera"]) kind = 7;
+    if (!kind && [name isEqualToString:@"Back Camera"]) kind = 5;
+    const char *path = kind == 5 ? "/dev/idroid-camera-stream"
+                     : kind == 6 ? "/dev/idroid-camera-ultrawide-stream"
+                     : kind == 7 ? "/dev/idroid-camera-front-stream" : NULL;
+    if (!path) continue;
+    BOOL front = kind == 7;
+    NSString *port = device[@"iDroidPortType"];
+    if (![port isKindOfClass:[NSString class]])
+      port = front ? @"PortTypeFront" : kind == 6 ? @"PortTypeBackSuperWide" : @"PortTypeBack";
     NSDictionary *formats = device[@"MultiStream"][@"FigCaptureStreamFormats"];
     // Prepared profiles have one physical stream format per wide-angle lens.
     NSDictionary *format = formats.count == 1 ? [formats allValues].firstObject : nil;
@@ -758,6 +777,9 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     state->width = [format[@"SensorWidth"] intValue];
     state->height = [format[@"SensorHeight"] intValue];
     state->front = front;
+    state->device = path;
+    state->port = CFRetain((CFStringRef)port);
+    state->unique = CFRetain((CFStringRef)name);
     state->properties = [device[@"iDroidLensProperties"] mutableCopy];
     [streams addObject:(id)stream];
     CFRelease(stream);

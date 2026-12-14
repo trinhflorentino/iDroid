@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/fileport.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -45,6 +46,8 @@ int main(void) {
 
   int fd = open(TORCH_DEV, O_RDWR | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) return fail("open");
+  fileport_t port;
+  if (fileport_makeport(fd, &port) == 0) return fail("export writable torch");
 
   struct TorchStatus status;
   ssize_t n = read(fd, &status, sizeof status);

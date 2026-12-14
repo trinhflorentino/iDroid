@@ -69,7 +69,7 @@ int err(int e) {
   }
 }
 
-int open_flags_to_linux(int d) {
+int open_flags_to_linux(int d, const char* host_path) {
   int l = d & O_ACCMODE_;
   if (d & O_NONBLOCK_) l |= O_NONBLOCK;
   if (d & O_APPEND_) l |= O_APPEND;
@@ -81,7 +81,14 @@ int open_flags_to_linux(int d) {
   if (d & O_DIRECTORY_) l |= O_DIRECTORY;
   if (d & O_DSYNC_) l |= O_DSYNC;
   if (d & O_CLOEXEC_) l |= O_CLOEXEC;
-  if (d & O_SYMLINK_) l |= O_PATH | O_NOFOLLOW;
+  if (d & O_SYMLINK_) {
+    // O_SYMLINK opens regular files normally. O_PATH would make fremovexattr
+    // fail with EBADF when BrowserEngineKit marks a completed download syncable.
+    // Keep O_NOFOLLOW even if a link replaces the file between lstat and open.
+    l |= O_NOFOLLOW;
+    struct stat st;
+    if (!host_path || lstat(host_path, &st) != 0 || !S_ISREG(st.st_mode)) l |= O_PATH;
+  }
   return l;
 }
 

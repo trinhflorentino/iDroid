@@ -1,0 +1,10 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="clip_send">テキストを iOS に送信</string>
+    <string name="clip_get">iOS からテキストをコピー</string>
+    <string name="clip_ok">テキストをコピーしました</string>
+    <string name="clip_failed">テキストがないか、クリップボードを利用できません</string>
+    <string name="clip_long">テキストが 4087 UTF-8 バイトを超えています</string>
+    <string name="clip_title">クリップボード</string>
+    <string name="clip_detail">iDroid アシスタント経由でプレーンテキストをやり取りします</string>
+</resources>

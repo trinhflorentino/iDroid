@@ -10,9 +10,14 @@ namespace idroid::vm {
 
 inline constexpr uint64_t kPage = 0x4000;
 inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZERO
-// WebKit needs a contiguous 32 GiB mmap for Gigacage. The fixed 34–50 GiB
+// WebKit needs a contiguous 32 GiB mmap for Gigacage on iOS, and a 128 GiB mmap
+// (trimmed to a 64 GiB-aligned 64 GiB region) on macOS. The fixed 34–50 GiB
 // reservation splits the address space below the commpages.
-inline constexpr uint64_t kGuestHi = 0x1800000000ull;   // 96 GiB
+inline constexpr uint64_t kGuestHiDefault = 0x1800000000ull;  // 96 GiB (iOS/watchOS/iPadOS)
+inline constexpr uint64_t kGuestHiMac = 0x3000000000ull;      // 192 GiB (macOS: 128 GiB above commpages)
+inline constexpr uint64_t kGuestHiMax = kGuestHiMac;
+inline uint64_t g_guest_hi = kGuestHiDefault;
+inline uint64_t guest_hi() { return g_guest_hi; }
 inline constexpr uint64_t kSharedRegionBase = 0x180000000ull;
 inline constexpr uint64_t kCommpage = 0xFFFFFC000ull;
 inline constexpr uint64_t kCommpageRo = 0xFFFFF4000ull;
@@ -29,9 +34,10 @@ bool is_heap_tag(uint32_t tag);
 
 inline uint64_t round_up(uint64_t v) { return (v + kPage - 1) & ~(kPage - 1); }
 inline uint64_t round_down(uint64_t v) { return v & ~(kPage - 1); }
-inline bool in_guest(uint64_t a) { return a >= kGuestLo && a < kGuestHi; }
+inline bool in_guest(uint64_t a) { return a >= kGuestLo && a < guest_hi(); }
 inline bool range_in_guest(uint64_t a, uint64_t len) {
-  return a >= kGuestLo && a <= kGuestHi && len <= kGuestHi - a;
+  uint64_t hi = guest_hi();
+  return a >= kGuestLo && a <= hi && len <= hi - a;
 }
 
 // Reserves the whole range PROT_NONE. Called once, before anything else maps.
@@ -54,6 +60,8 @@ void clear_ro_cache_dirty();
 // Marks [addr, addr+len) used or free in the allocator (no host mapping change).
 void mark(uint64_t addr, uint64_t len, bool used);
 bool is_free(uint64_t addr, uint64_t len);
+// Guest virtual bytes currently mapped (excluding the unused PROT_NONE reservation).
+uint64_t mapped_bytes();
 
 // Finds a free, page-aligned range of len bytes at or above hint (first fit), marks it
 // used and returns it; 0 if none. align is a power of two >= kPage.

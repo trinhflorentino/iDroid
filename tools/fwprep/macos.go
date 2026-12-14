@@ -3,21 +3,22 @@
 package main
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
 	"hash/fnv"
-	stdimage "image"
-	"image/color"
-	"image/jpeg"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/blacktop/go-plist"
 )
@@ -37,6 +38,7 @@ func macVolumeUUID(bsd string) string {
 // Display TimingElements and IOFBTransform are written with default geometry and synced at
 // boot by ikernel (kernel/iokit.cpp:sync_display_timing) to match --panel and --refresh.
 func buildMacRegistry(dt *dtNode) *regNode {
+	const displayUUID = "00000000-0000-0000-0000-000000000001"
 	id := &ids{0x100000100}
 
 	modelStr := macDevice
@@ -76,6 +78,20 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		"arm-io": {{"soc-generation", vData("H10\x00")}},
 		"chosen": {
 			{"display-scale", vData(u32(2))},
+			// 16-byte housing-color structure populated by iBoot from syscfg on Apple Silicon
+			// Macs (version 1, enclosure color 2 = silver).
+			{"housing-color", vData([]byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0})},
+			// Empty SysCfg v2 header ('SCfg', size=24, maxSize=24, version=0x00020002, flags=0, count=0).
+			// Without it, libMobileGestalt falls back to IOServiceAddMatchingNotification for
+			// AppleDiagnosticDataAccessReadOnly and stalls every AppKit process launch for 5 seconds.
+			{"syscfg-v2-data", vData([]byte{
+				'g', 'f', 'C', 'S',
+				24, 0, 0, 0,
+				24, 0, 0, 0,
+				2, 0, 2, 0,
+				0, 0, 0, 0,
+				0, 0, 0, 0,
+			})},
 		},
 	}
 
@@ -163,6 +179,7 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		service("AppleSEPManager", "AppleSEPManager", base, nil, id),
 		service("IOKitDiagnostics", "IOKitDiagnostics", base, nil, id),
 		service("IOUserServer", "IOUserServer", base, nil, id),
+		batteryService(id),
 	}
 
 	// APFS storage hierarchy for macOS (System sealed + Data RW + Preboot + VM + iSC).
@@ -277,6 +294,8 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		hidService(id, "keyboard", "Apple Internal Keyboard", 0x01, 0x06, nil),
 		hidService(id, "pointer", "Apple Internal Trackpad", 0x01, 0x02, nil),
 		hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil),
+		hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04,
+			vDict{{"DisplayIntegrated", vBool(true)}, {"displayUUID", vStr(displayUUID)}}),
 	)
 
 	var find func(n *regNode, name string) *regNode
@@ -327,8 +346,8 @@ func buildMacRegistry(dt *dtNode) *regNode {
 					{"FullFrameRequired", vBool(true)},
 				}},
 				{"IOFBTransform", vU32(0)},
-				{"IOMFBUUID", vStr("00000000-0000-0000-0000-000000000001")},
-				{"DisplayContainerID", vStr("00000000-0000-0000-0000-000000000001")},
+				{"IOMFBUUID", vStr(displayUUID)},
+				{"DisplayContainerID", vStr(displayUUID)},
 				{"IOMFBDisplayRefresh", vU32(60)},
 				{"Transport", vDict{
 					{"Downstream", vStr("DisplayPort")},
@@ -510,191 +529,6 @@ func writeXMLPlist(path string, v any) error {
 	return os.WriteFile(path, b, 0o644)
 }
 
-// prescaleWallpaper aspect-fills src into tw x th JPEG at dst so Aqua desktop loads in <50 ms.
-func prescaleWallpaper(src, dst string, tw, th int) error {
-	f, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	img, err := jpeg.Decode(f)
-	if err != nil {
-		return err
-	}
-	sb := img.Bounds()
-	sw, sh := sb.Dx(), sb.Dy()
-	if sw <= 0 || sh <= 0 {
-		return fmt.Errorf("empty wallpaper")
-	}
-	scale := math.Max(float64(tw)/float64(sw), float64(th)/float64(sh))
-	cropW := float64(tw) / scale
-	cropH := float64(th) / scale
-	ox := float64(sb.Min.X) + (float64(sw)-cropW)/2.0
-	oy := float64(sb.Min.Y) + (float64(sh)-cropH)/2.0
-
-	out := stdimage.NewRGBA(stdimage.Rect(0, 0, tw, th))
-	for y := 0; y < th; y++ {
-		sy := oy + (float64(y)+0.5)/scale - 0.5
-		y0 := int(math.Floor(sy))
-		fy := sy - float64(y0)
-		y1 := y0 + 1
-		if y0 < sb.Min.Y {
-			y0 = sb.Min.Y
-		}
-		if y1 >= sb.Max.Y {
-			y1 = sb.Max.Y - 1
-		}
-		for x := 0; x < tw; x++ {
-			sx := ox + (float64(x)+0.5)/scale - 0.5
-			x0 := int(math.Floor(sx))
-			fx := sx - float64(x0)
-			x1 := x0 + 1
-			if x0 < sb.Min.X {
-				x0 = sb.Min.X
-			}
-			if x1 >= sb.Max.X {
-				x1 = sb.Max.X - 1
-			}
-			r00, g00, b00, _ := img.At(x0, y0).RGBA()
-			r10, g10, b10, _ := img.At(x1, y0).RGBA()
-			r01, g01, b01, _ := img.At(x0, y1).RGBA()
-			r11, g11, b11, _ := img.At(x1, y1).RGBA()
-			lerp := func(c00, c10, c01, c11 uint32) uint8 {
-				top := float64(c00)*(1-fx) + float64(c10)*fx
-				bot := float64(c01)*(1-fx) + float64(c11)*fx
-				v := (top*(1-fy) + bot*fy) / 257.0
-				if v < 0 {
-					return 0
-				}
-				if v > 255 {
-					return 255
-				}
-				return uint8(v + 0.5)
-			}
-			out.SetRGBA(x, y, color.RGBA{
-				R: lerp(r00, r10, r01, r11),
-				G: lerp(g00, g10, g01, g11),
-				B: lerp(b00, b10, b01, b11),
-				A: 255,
-			})
-		}
-	}
-	w, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer w.Close()
-	return jpeg.Encode(w, out, &jpeg.Options{Quality: 90})
-}
-
-const macDesktopInitRuby = `#!/usr/bin/ruby
-# SPDX-License-Identifier: GPL-3.0-or-later
-
-require "fiddle"
-$stdout.sync = true
-$stderr.sync = true
-
-cg = Fiddle.dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-sl = Fiddle.dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight")
-main_id_fn = Fiddle::Function.new(cg["CGMainDisplayID"], [], Fiddle::TYPE_INT)
-rot_fn = Fiddle::Function.new(sl["SLSSetDisplayRotation"], [Fiddle::TYPE_INT, Fiddle::TYPE_INT], Fiddle::TYPE_INT)
-w_fn = Fiddle::Function.new(cg["CGDisplayPixelsWide"], [Fiddle::TYPE_INT], Fiddle::TYPE_SIZE_T)
-h_fn = Fiddle::Function.new(cg["CGDisplayPixelsHigh"], [Fiddle::TYPE_INT], Fiddle::TYPE_SIZE_T)
-
-# Rotate to 270 deg CCW landscape only when the panel is portrait (no-op on native landscape panels).
-15.times do
-  did = main_id_fn.call
-  if did != 0
-    break if w_fn.call(did) > h_fn.call(did)
-    r = rot_fn.call(did, 270)
-    break if r == 0
-  end
-  sleep 0.5
-end
-
-# Host Desktop backdrop in the Aqua user session.
-if File.exist?("/tmp/idroid-backdrop.pid")
-  old = File.read("/tmp/idroid-backdrop.pid").to_i
-  exit 0 if old > 1 && old != Process.pid && (Process.kill(0, old) rescue false)
-end
-File.write("/tmp/idroid-backdrop.pid", Process.pid.to_s) rescue nil
-
-objc = Fiddle.dlopen("/usr/lib/libobjc.A.dylib")
-Fiddle.dlopen("/System/Library/Frameworks/Foundation.framework/Foundation")
-Fiddle.dlopen("/System/Library/Frameworks/AppKit.framework/AppKit")
-
-get_cls = Fiddle::Function.new(objc["objc_getClass"], [Fiddle::TYPE_VOIDP], Fiddle::TYPE_VOIDP)
-sel_reg = Fiddle::Function.new(objc["sel_registerName"], [Fiddle::TYPE_VOIDP], Fiddle::TYPE_VOIDP)
-msg0 = Fiddle::Function.new(objc["objc_msgSend"], [Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP], Fiddle::TYPE_VOIDP)
-msg1 = Fiddle::Function.new(objc["objc_msgSend"], [Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP], Fiddle::TYPE_VOIDP)
-msg1_i = Fiddle::Function.new(objc["objc_msgSend"], [Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP, Fiddle::TYPE_LONG], Fiddle::TYPE_VOIDP)
-msg_rect_init = Fiddle::Function.new(
-  objc["objc_msgSend"],
-  [Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP,
-   Fiddle::TYPE_DOUBLE, Fiddle::TYPE_DOUBLE, Fiddle::TYPE_DOUBLE, Fiddle::TYPE_DOUBLE,
-   Fiddle::TYPE_LONG, Fiddle::TYPE_LONG, Fiddle::TYPE_CHAR],
-  Fiddle::TYPE_VOIDP
-)
-msg_rect_only = Fiddle::Function.new(
-  objc["objc_msgSend"],
-  [Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP,
-   Fiddle::TYPE_DOUBLE, Fiddle::TYPE_DOUBLE, Fiddle::TYPE_DOUBLE, Fiddle::TYPE_DOUBLE],
-  Fiddle::TYPE_VOIDP
-)
-
-nsstr = ->(s) { msg1.call(get_cls.call("NSString"), sel_reg.call("stringWithUTF8String:"), s) }
-app = msg0.call(get_cls.call("NSApplication"), sel_reg.call("sharedApplication"))
-msg1_i.call(app, sel_reg.call("setActivationPolicy:"), 2)
-
-did = main_id_fn.call
-pw = w_fn.call(did).to_f
-ph = h_fn.call(did).to_f
-pw = 1170.0 if pw < 100.0
-ph = 540.0 if ph < 100.0
-
-win = msg_rect_init.call(
-  msg0.call(get_cls.call("NSWindow"), sel_reg.call("alloc")),
-  sel_reg.call("initWithContentRect:styleMask:backing:defer:"),
-  0.0, 0.0, pw, ph, 0, 2, 0
-)
-msg1_i.call(win, sel_reg.call("setLevel:"), -2147483610)
-msg1_i.call(win, sel_reg.call("setIgnoresMouseEvents:"), 1)
-msg1_i.call(win, sel_reg.call("setCollectionBehavior:"), 81)
-msg1_i.call(win, sel_reg.call("setHasShadow:"), 0)
-
-img_path = File.exist?("/Library/Application Support/iDroid/wallpaper.jpg") ? "/Library/Application Support/iDroid/wallpaper.jpg" : "/System/Library/Wallpapers/.default/DefaultAerial.jpg"
-img = msg1.call(
-  msg0.call(get_cls.call("NSImage"), sel_reg.call("alloc")),
-  sel_reg.call("initWithContentsOfFile:"),
-  nsstr.call(img_path)
-)
-# Aspect-fill any display aspect ratio (phones and tablets alike).
-src_w = img_path.end_with?("wallpaper.jpg") ? 2340.0 : 16.0
-src_h = img_path.end_with?("wallpaper.jpg") ? 1080.0 : 9.0
-sc = [pw / src_w, ph / src_h].max
-iw = src_w * sc
-ih = src_h * sc
-ix = (pw - iw) / 2.0
-iy = (ph - ih) / 2.0
-
-root_v = msg_rect_only.call(
-  msg0.call(get_cls.call("NSView"), sel_reg.call("alloc")),
-  sel_reg.call("initWithFrame:"),
-  0.0, 0.0, pw, ph
-)
-iv = msg_rect_only.call(
-  msg0.call(get_cls.call("NSImageView"), sel_reg.call("alloc")),
-  sel_reg.call("initWithFrame:"),
-  ix, iy, iw, ih
-)
-msg1_i.call(iv, sel_reg.call("setImageScaling:"), 1)
-msg1.call(iv, sel_reg.call("setImage:"), img)
-msg1.call(root_v, sel_reg.call("addSubview:"), iv)
-msg1.call(win, sel_reg.call("setContentView:"), root_v)
-msg1.call(win, sel_reg.call("orderFrontRegardless"), nil)
-msg0.call(app, sel_reg.call("run"))
-`
-
 var macCoreDaemons = map[string]bool{
 	"com.apple.logd":                           true,
 	"com.apple.notifyd":                        true,
@@ -720,59 +554,86 @@ var macCoreDaemons = map[string]bool{
 }
 
 var macDisabledDaemons = map[string]bool{
-	"com.apple.DumpPanic":                     true,
-	"com.apple.DumpPanicRecoveryOS":           true,
-	"com.apple.watchdogd":                     true,
-	"com.apple.fairplayd":                     true,
-	"com.apple.AppleQEMUGuestAgent":           true,
-	"com.apple.analyticsd":                    true,
-	"com.apple.osanalytics.osanalyticshelper": true,
-	"com.apple.systemstats.daily":             true,
-	"com.apple.systemstats.analysis":          true,
-	"com.apple.softwareupdated":               true,
-	"com.apple.mobileassetd":                  true,
-	"com.apple.wifid":                         true,
-	"com.apple.wifiFirmwareLoader":            true,
-	"com.apple.bluetoothd":                    true,
-	"com.apple.CommCenter":                    true,
-	"com.apple.locationd":                     true,
-	"com.apple.cloudd":                        true,
-	"com.apple.apsd":                          true,
-	"com.apple.backupd":                       true,
-	"com.apple.homed":                         true,
-	"com.apple.spotlightknowledged":           true,
-	"com.apple.mds":                           true,
-	"com.apple.mds_stores":                    true,
-	"com.apple.mds_spindump":                  true,
-	"com.apple.scsid":                         true,
-	"com.apple.IOMFB_bics_daemon":             true,
-	"com.apple.thermalmonitord":               true,
-	"com.apple.peakpowermanagerd":             true,
-	"com.apple.corebrightnessd":               true,
-	"com.apple.corerepaird":                   true,
-	"com.apple.remoted":                       true,
-	"com.apple.CSCSupportd":                   true,
-	"com.apple.clocksyncd":                    true,
-	"com.apple.powerd":                        true,
-	"com.apple.AppSSODaemon":                  true,
-	"com.apple.AppSSOAgent.login":             true,
-	"com.apple.timed":                         true,
-	"com.apple.colorsyncd":                    true,
-	"com.apple.AMPDeviceDiscoveryAgent":       true,
-	"com.apple.Siri.agent":                    true,
-	"com.apple.sirittsd":                      true,
-	"com.apple.SiriTTSTrainingAgent":          true,
-	"com.apple.sysextd":                       true,
-	"com.apple.mdmclient.daemon":              true,
-	"com.apple.mdmclient.daemon.runatboot":    true,
-	"com.apple.systemkeychain":                true,
-	"com.apple.metadata.mds":                  true,
-	"com.apple.metadata.mds.index":            true,
-	"com.apple.metadata.mds.scan":             true,
-	"com.apple.metadata.mds.spindump":         true,
-	"com.apple.postfix.master":                true,
-	"com.apple.postfix.newaliases":            true,
-	"com.apple.findmymacd":                    true,
+	"com.apple.DumpPanic":                        true,
+	"com.apple.DumpPanicRecoveryOS":              true,
+	"com.apple.watchdogd":                        true,
+	"com.apple.fairplayd":                        true,
+	"com.apple.AppleQEMUGuestAgent":              true,
+	"com.apple.analyticsd":                       true,
+	"com.apple.osanalytics.osanalyticshelper":    true,
+	"com.apple.systemstats.daily":                true,
+	"com.apple.systemstats.analysis":             true,
+	"com.apple.softwareupdated":                  true,
+	"com.apple.mobileassetd":                     true,
+	"com.apple.wifid":                            true,
+	"com.apple.wifiFirmwareLoader":               true,
+	"com.apple.bluetoothd":                       true,
+	"com.apple.CommCenter":                       true,
+	"com.apple.locationd":                        true,
+	"com.apple.cloudd":                           true,
+	"com.apple.apsd":                             true,
+	"com.apple.backupd":                          true,
+	"com.apple.homed":                            true,
+	"com.apple.spotlightknowledged":              true,
+	"com.apple.mds":                              true,
+	"com.apple.mds_stores":                       true,
+	"com.apple.mds_spindump":                     true,
+	"com.apple.scsid":                            true,
+	"com.apple.IOMFB_bics_daemon":                true,
+	"com.apple.thermalmonitord":                  true,
+	"com.apple.peakpowermanagerd":                true,
+	"com.apple.corebrightnessd":                  true,
+	"com.apple.corerepaird":                      true,
+	"com.apple.remoted":                          true,
+	"com.apple.CSCSupportd":                      true,
+	"com.apple.clocksyncd":                       true,
+	"com.apple.AppSSODaemon":                     true,
+	"com.apple.AppSSOAgent.login":                true,
+	"com.apple.timed":                            true,
+	"com.apple.colorsyncd":                       true,
+	"com.apple.AMPDeviceDiscoveryAgent":          true,
+	"com.apple.Siri.agent":                       true,
+	"com.apple.sirittsd":                         true,
+	"com.apple.SiriTTSTrainingAgent":             true,
+	"com.apple.sysextd":                          true,
+	"com.apple.mdmclient.daemon":                 true,
+	"com.apple.mdmclient.daemon.runatboot":       true,
+	"com.apple.systemkeychain":                   true,
+	"com.apple.metadata.mds":                     true,
+	"com.apple.metadata.mds.index":               true,
+	"com.apple.metadata.mds.scan":                true,
+	"com.apple.metadata.mds.spindump":            true,
+	"com.apple.postfix.master":                   true,
+	"com.apple.postfix.newaliases":               true,
+	"com.apple.findmymacd":                       true,
+	"com.apple.airportd":                         true,
+	"com.apple.biometrickitd":                    true,
+	"com.apple.fairplaydeviceidentityd":          true,
+	"com.apple.usbmuxd":                          true,
+	"com.apple.AirPlayXPCHelper":                 true,
+	"com.apple.GameController.gamecontrollerd":   true,
+	"com.apple.gamepolicyd":                      true,
+	"com.apple.cmio.VDCAssistant":                true,
+	"com.apple.cmio.iOSScreenCaptureAssistant":   true,
+	"com.apple.cmio.registerassistantservice":    true,
+	"com.apple.cmio.uvcassistantextension":       true,
+	"com.apple.cmio.videodriverkithostextension": true,
+	"com.apple.CryptoTokenKit.ahp":               true,
+	"com.apple.ctkd":                             true,
+	"com.apple.PerfPowerServices":                true,
+	"com.apple.PerfPowerServicesExtended":        true,
+	"com.apple.powerexperienced":                 true,
+	"com.apple.PowerUIAgent":                     true,
+	"com.apple.symptomsd":                        true,
+	"com.apple.symptomsd-diag":                   true,
+	"com.apple.spindump":                         true,
+	"com.apple.SubmitDiagInfo":                   true,
+	"com.apple.suhelperd":                        true,
+	"com.apple.dasd":                             true,
+	"com.apple.coreduetd":                        true,
+	"com.apple.contextstored":                    true,
+	"com.apple.biomed":                           true,
+	"com.apple.ospredictiond":                    true,
 }
 
 // Core user-session LaunchAgents that keep RunAtLoad/KeepAlive verbatim for LoginWindow
@@ -780,120 +641,136 @@ var macDisabledDaemons = map[string]bool{
 // stripped so it only spawns on demand via MachServices instead of launching ~180 idle cloud
 // and AI agents at login.
 var macCoreAgents = map[string]bool{
-	"com.apple.Dock":                                         true,
-	"com.apple.Dock.agent":                                   true,
-	"com.apple.Finder":                                       true,
-	"com.apple.WindowManager":                                true,
-	"com.apple.WindowManager.agent":                          true,
-	"com.apple.SystemUIServer":                               true,
-	"com.apple.SystemUIServer.agent":                         true,
-	"com.apple.controlcenter":                                true,
-	"com.apple.controlcenter.PreloginSystemBannerRenderer":   true,
-	"com.apple.notificationcenterui":                         true,
-	"com.apple.notificationcenterui.agent":                   true,
-	"com.apple.UserEventAgent-Aqua":                          true,
-	"com.apple.UserEventAgent-LoginWindow":                   true,
-	"com.apple.cfprefsd.xpc.agent":                           true,
-	"com.apple.distnoted.xpc.agent":                          true,
-	"com.apple.pboard":                                       true,
-	"com.apple.fontd":                                        true,
-	"com.apple.fontd.useragent":                              true,
-	"com.apple.iconservices.iconservicesagent":               true,
-	"com.apple.imklaunchagent":                               true,
-	"com.apple.TextInputMenuAgent":                           true,
-	"com.apple.TextInputSwitcher":                            true,
-	"com.apple.talagent":                                     true,
-	"com.apple.coreservices.uiagent":                         true,
-	"com.apple.coreservices.sharedfilelistd":                 true,
-	"com.apple.lsd":                                          true,
-	"com.apple.tccd":                                         true,
-	"com.apple.trustd.agent":                                 true,
-	"com.apple.secinitd":                                     true,
-	"com.apple.CoreAuthentication.agent":                     true,
-	"com.apple.wallpaper":                                    true,
-	"com.apple.wallpaper.agent":                              true,
-	"dev.idroid.macos.desktop":                               true,
+	"com.apple.Dock":                                       true,
+	"com.apple.Dock.agent":                                 true,
+	"com.apple.Finder":                                     true,
+	"com.apple.WindowManager":                              true,
+	"com.apple.WindowManager.agent":                        true,
+	"com.apple.SystemUIServer":                             true,
+	"com.apple.SystemUIServer.agent":                       true,
+	"com.apple.controlcenter":                              true,
+	"com.apple.controlcenter.PreloginSystemBannerRenderer": true,
+	"com.apple.notificationcenterui":                       true,
+	"com.apple.notificationcenterui.agent":                 true,
+	"com.apple.UserEventAgent-Aqua":                        true,
+	"com.apple.UserEventAgent-LoginWindow":                 true,
+	"com.apple.cfprefsd.xpc.agent":                         true,
+	"com.apple.distnoted.xpc.agent":                        true,
+	"com.apple.pboard":                                     true,
+	"com.apple.fontd":                                      true,
+	"com.apple.fontd.useragent":                            true,
+	"com.apple.iconservices.iconservicesagent":             true,
+	"com.apple.imklaunchagent":                             true,
+	"com.apple.TextInputMenuAgent":                         true,
+	"com.apple.TextInputSwitcher":                          true,
+	"com.apple.talagent":                                   true,
+	"com.apple.coreservices.uiagent":                       true,
+	"com.apple.coreservices.sharedfilelistd":               true,
+	"com.apple.lsd":                                        true,
+	"com.apple.tccd":                                       true,
+	"com.apple.trustd.agent":                               true,
+	"com.apple.secinitd":                                   true,
+	"com.apple.CoreAuthentication.agent":                   true,
+	"com.apple.wallpaper":                                  true,
+	"com.apple.wallpaper.agent":                            true,
 }
 
 // Cloud, Siri/AI, and hardware-only agents that consume gigabytes of RAM or
 // crash-loop in the guest even when poked on demand.
 var macDisabledAgents = map[string]bool{
-	"com.apple.Siri":                                        true,
-	"com.apple.Siri.agent":                                  true,
-	"com.apple.siriknowledged":                              true,
-	"com.apple.sirittsd":                                    true,
-	"com.apple.SiriTTSTrainingAgent":                        true,
-	"com.apple.assistantd":                                  true,
-	"com.apple.assistant_service":                           true,
-	"com.apple.siriactionsd":                                true,
-	"com.apple.intelligenceflowd":                           true,
-	"com.apple.intelligencecontextd":                        true,
-	"com.apple.intelligenceplatformd":                       true,
-	"com.apple.intelligencetasksd":                          true,
-	"com.apple.visualintelligenced":                         true,
-	"com.apple.callintelligenced":                           true,
-	"com.apple.GenerativeFunctions.agentstored":             true,
-	"com.apple.campo":                                       true,
-	"com.apple.generativeexperiencesd":                      true,
-	"com.apple.SoftwareUpdateNotificationManager":           true,
-	"com.apple.softwareupdate_notify_agent":                 true,
-	"com.apple.sharingd":                                    true,
-	"com.apple.cloudd":                                      true,
-	"com.apple.bird":                                        true,
-	"com.apple.itunescloudd":                                true,
-	"com.apple.findmydevice-user-agent":                     true,
-	"com.apple.findmylocateagent":                           true,
+	"dev.idroid.macos.desktop":                               true,
+	"com.apple.Siri":                                         true,
+	"com.apple.Siri.agent":                                   true,
+	"com.apple.siriknowledged":                               true,
+	"com.apple.sirittsd":                                     true,
+	"com.apple.SiriTTSTrainingAgent":                         true,
+	"com.apple.assistantd":                                   true,
+	"com.apple.assistant_service":                            true,
+	"com.apple.siriactionsd":                                 true,
+	"com.apple.intelligenceflowd":                            true,
+	"com.apple.intelligencecontextd":                         true,
+	"com.apple.intelligenceplatformd":                        true,
+	"com.apple.intelligencetasksd":                           true,
+	"com.apple.visualintelligenced":                          true,
+	"com.apple.callintelligenced":                            true,
+	"com.apple.GenerativeFunctions.agentstored":              true,
+	"com.apple.campo":                                        true,
+	"com.apple.generativeexperiencesd":                       true,
+	"com.apple.SoftwareUpdateNotificationManager":            true,
+	"com.apple.softwareupdate_notify_agent":                  true,
+	"com.apple.sharingd":                                     true,
+	"com.apple.cloudd":                                       true,
+	"com.apple.bird":                                         true,
+	"com.apple.itunescloudd":                                 true,
+	"com.apple.findmydevice-user-agent":                      true,
+	"com.apple.findmylocateagent":                            true,
 	"com.apple.icloud.findmydeviced.findmydevice-user-agent": true,
-	"com.apple.icloud.searchpartyuseragent":                 true,
-	"com.apple.searchpartyd":                                true,
-	"com.apple.identityservicesd":                           true,
-	"com.apple.imagent":                                     true,
-	"com.apple.callservicesd":                               true,
-	"com.apple.telephonyutilities.callservicesd":            true,
-	"com.apple.CommCenter-osx":                              true,
-	"com.apple.remindd":                                     true,
-	"com.apple.suggestd":                                    true,
-	"com.apple.AppSSOAgent":                                 true,
-	"com.apple.CoreLocationAgent":                           true,
-	"com.apple.AirPlayUIAgent":                              true,
-	"com.apple.chronod":                                     true,
-	"com.apple.rapportd":                                    true,
-	"com.apple.audioaccessoryd":                             true,
-	"com.apple.routined":                                    true,
-	"com.apple.amsaccountsd":                                true,
-	"com.apple.amsengagementd":                              true,
-	"com.apple.appleaccountd":                               true,
-	"com.apple.parsecd":                                     true,
-	"com.apple.linkd":                                       true,
-	"com.apple.transparencyd":                               true,
-	"com.apple.ScreenTimeAgent":                             true,
-	"com.apple.knowledge-agent":                             true,
-	"com.apple.photoanalysisd":                              true,
-	"com.apple.mediaanalysisd":                              true,
-	"com.apple.photolibraryd":                               true,
-	"com.apple.askpermissiond":                              true,
-	"com.apple.AskPermissionUI":                             true,
-	"com.apple.assistant_cdmd":                              true,
-	"com.apple.siriappintentsd":                             true,
-	"com.apple.siriinferenced":                              true,
-	"com.apple.BiomeAgent":                                  true,
-	"com.apple.biomesyncd":                                  true,
-	"com.apple.corespotlightd":                              true,
-	"com.apple.corespotlightservice":                        true,
-	"com.apple.managedcorespotlightd":                       true,
-	"com.apple.spotlightknowledged.importer":                true,
-	"com.apple.spotlightknowledged.updater":                 true,
-	"com.apple.findmy.findmylocateagent":                    true,
-	"com.apple.findmymacmessenger":                          true,
-	"com.apple.ScreenTimeSettingsAgent":                     true,
-	"com.apple.UsageTrackingAgent":                          true,
-	"com.apple.commerce":                                    true,
-	"com.apple.synapse.contentlinkingd":                     true,
-	"com.apple.ap.promotedcontentd":                         true,
-	"com.apple.appleseed.seedusaged":                        true,
-	"com.apple.appleseed.seedusaged.postinstall":            true,
-	"com.apple.StatusKitAgent":                              true,
-	"com.apple.PowerUIAgent":                                true,
+	"com.apple.icloud.searchpartyuseragent":                  true,
+	"com.apple.searchpartyd":                                 true,
+	"com.apple.identityservicesd":                            true,
+	"com.apple.imagent":                                      true,
+	"com.apple.callservicesd":                                true,
+	"com.apple.telephonyutilities.callservicesd":             true,
+	"com.apple.CommCenter-osx":                               true,
+	"com.apple.remindd":                                      true,
+	"com.apple.suggestd":                                     true,
+	"com.apple.AppSSOAgent":                                  true,
+	"com.apple.CoreLocationAgent":                            true,
+	"com.apple.AirPlayUIAgent":                               true,
+	"com.apple.chronod":                                      true,
+	"com.apple.rapportd":                                     true,
+	"com.apple.audioaccessoryd":                              true,
+	"com.apple.routined":                                     true,
+	"com.apple.amsaccountsd":                                 true,
+	"com.apple.amsengagementd":                               true,
+	"com.apple.appleaccountd":                                true,
+	"com.apple.parsecd":                                      true,
+	"com.apple.linkd":                                        true,
+	"com.apple.transparencyd":                                true,
+	"com.apple.ScreenTimeAgent":                              true,
+	"com.apple.knowledge-agent":                              true,
+	"com.apple.photoanalysisd":                               true,
+	"com.apple.mediaanalysisd":                               true,
+	"com.apple.photolibraryd":                                true,
+	"com.apple.askpermissiond":                               true,
+	"com.apple.AskPermissionUI":                              true,
+	"com.apple.assistant_cdmd":                               true,
+	"com.apple.siriappintentsd":                              true,
+	"com.apple.siriinferenced":                               true,
+	"com.apple.BiomeAgent":                                   true,
+	"com.apple.biomesyncd":                                   true,
+	"com.apple.corespotlightd":                               true,
+	"com.apple.corespotlightservice":                         true,
+	"com.apple.managedcorespotlightd":                        true,
+	"com.apple.spotlightknowledged.importer":                 true,
+	"com.apple.spotlightknowledged.updater":                  true,
+	"com.apple.findmy.findmylocateagent":                     true,
+	"com.apple.findmymacmessenger":                           true,
+	"com.apple.ScreenTimeSettingsAgent":                      true,
+	"com.apple.UsageTrackingAgent":                           true,
+	"com.apple.commerce":                                     true,
+	"com.apple.synapse.contentlinkingd":                      true,
+	"com.apple.ap.promotedcontentd":                          true,
+	"com.apple.appleseed.seedusaged":                         true,
+	"com.apple.appleseed.seedusaged.postinstall":             true,
+	"com.apple.StatusKitAgent":                               true,
+	"com.apple.PowerUIAgent":                                 true,
+	"com.apple.replayd":                                      true,
+	"com.apple.syncdefaultsd":                                true,
+	"com.apple.sociallayerd":                                 true,
+	"com.apple.SecureBackupDaemon":                           true,
+	"com.apple.coreservices.useractivityd":                   true,
+	"com.apple.coreservices.UASharedPasteboardProgressUI":    true,
+	"com.apple.dmd":                                          true,
+	"com.apple.ManagedSettingsAgent":                         true,
+	"com.apple.cmio.ContinuityCaptureAgent":                  true,
+	"com.apple.CryptoTokenKit.ahp.agent":                     true,
+	"com.apple.ctkd":                                         true,
+	"com.apple.GameController.gamecontrolleragentd":          true,
+	"com.apple.spindump_agent":                               true,
+	"com.apple.symptomsd-diag.agent":                         true,
+	"com.apple.ContextStoreAgent":                            true,
+	"com.apple.accessibility.axassetsd":                      true,
 }
 
 func macJobProgram(job map[string]any) string {
@@ -908,10 +785,180 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
+const macLaunchdPruneVersion = "mac-4\n"
+
+// applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
+// helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
+func applyMacLaunchdPruning(root string) error {
+	oldMask := syscall.Umask(0)
+	defer syscall.Umask(oldMask)
+
+	if err := pruneMacLaunchd(root); err != nil {
+		return err
+	}
+	if err := disableMacBluetoothAudioPlugin(root); err != nil {
+		return err
+	}
+	if err := removeLegacyMacDesktopBackdrop(root); err != nil {
+		return err
+	}
+	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
+	if err := writeFileAtomic(stampPath, []byte(macLaunchdPruneVersion)); err != nil {
+		return err
+	}
+	return os.Chmod(stampPath, 0o444)
+}
+
+// disableMacBluetoothAudioPlugin moves BTAudioHALPlugin.driver out of coreaudiod's
+// HAL scan directory because com.apple.bluetoothd is pruned on macOS: otherwise the
+// plugin spins at ~40% CPU and leaks XPC objects retrying bluetoothd with zero backoff.
+func disableMacBluetoothAudioPlugin(root string) error {
+	src := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver")
+	if _, err := os.Stat(src); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	dstDir := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL.disabled")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return err
+	}
+	dst := filepath.Join(dstDir, "BTAudioHALPlugin.driver")
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	return os.Rename(src, dst)
+}
+
+// refreshMacLaunchd re-runs macOS launchd pruning on an existing root when the offline
+// pruning rules change, without re-scanning the dyld shared cache.
+func refreshMacLaunchd(root string) error {
+	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	if _, err := os.Stat(cachePath); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macLaunchdPruneVersion {
+		return nil
+	}
+	return applyMacLaunchdPruning(root)
+}
+
+// ensureMacDNSJob registers dev.idroid.dns in macOS's launchd cache and LaunchDaemons
+// directory when /usr/libexec/idroid-dns is installed, taking com.apple.dnssd.service
+// over from mDNSResponder (mirroring ownJobs on iOS). Removing the binary restores
+// mDNSResponder's service cleanly.
+func ensureMacDNSJob(root string) error {
+	oldMask := syscall.Umask(0)
+	defer syscall.Umask(oldMask)
+
+	const service = "com.apple.dnssd.service"
+	dnsPlistPath := filepath.Join(root, "System/Library/LaunchDaemons/dev.idroid.dns.plist")
+	mdnsPlistPath := filepath.Join(root, "System/Library/LaunchDaemons/com.apple.mDNSResponder.plist")
+
+	_, binErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
+	if binErr != nil && !os.IsNotExist(binErr) {
+		return binErr
+	}
+	_, plistErr := os.Stat(dnsPlistPath)
+	if plistErr != nil && !os.IsNotExist(plistErr) {
+		return plistErr
+	}
+	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	// Fast path: when neither the binary nor its daemon plist exists and launchd.plist
+	// does not reference dev.idroid.dns, leave launchd.plist untouched.
+	if os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
+		return nil
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return err
+	}
+	lds, _ := doc["LaunchDaemons"].(map[string]any)
+	if lds == nil {
+		return nil
+	}
+	mdns, _ := lds[mdnsJobKey].(map[string]any)
+	services, _ := mdns["MachServices"].(map[string]any)
+	if services == nil {
+		return nil
+	}
+
+	changed := false
+	installed := false
+	if binErr == nil {
+		installed = true
+		job := map[string]any{
+			"Label":            "dev.idroid.dns",
+			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
+			"UserName":         "root",
+			"MachServices":     map[string]any{service: true},
+			"RunAtLoad":        true,
+			"KeepAlive":        true,
+		}
+		if services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job) || plistErr != nil {
+			delete(services, service)
+			lds[dnsJobKey] = job
+			changed = true
+		}
+	} else {
+		if lds[dnsJobKey] != nil || services[service] == nil || plistErr == nil {
+			delete(lds, dnsJobKey)
+			services[service] = true
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	out, err := plist.Marshal(doc, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(cachePath, out); err != nil {
+		return err
+	}
+	_ = os.Chmod(cachePath, 0o444)
+
+	ldDir := filepath.Join(root, "System/Library/LaunchDaemons")
+	if info, err := os.Stat(ldDir); err == nil && info.IsDir() {
+		if b, err := plist.Marshal(mdns, plist.XMLFormat); err == nil {
+			if err := writeFileAtomic(mdnsPlistPath, b); err != nil {
+				return err
+			}
+			_ = os.Chmod(mdnsPlistPath, 0o444)
+		}
+		if installed {
+			b, err := plist.Marshal(lds[dnsJobKey], plist.XMLFormat)
+			if err != nil {
+				return err
+			}
+			if err := writeFileAtomic(dnsPlistPath, b); err != nil {
+				return err
+			}
+			_ = os.Chmod(dnsPlistPath, 0o444)
+		} else {
+			if err := os.Remove(dnsPlistPath); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // pruneMacLaunchd trims hardware- and cloud-only Apple daemons from the offline system
 // image's launchd cache and LaunchDaemons/LaunchAgents directories so boot stays responsive.
-// It never adds any iDroid jobs under /System (the desktop helper lives strictly on the
-// writable Data volume under /Library/LaunchAgents).
 func pruneMacLaunchd(root string) error {
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	origPath := cachePath + ".orig"
@@ -1001,12 +1048,6 @@ func pruneMacLaunchd(root string) error {
 			delete(job, "KeepAlive")
 			delete(job, "LaunchEvents")
 		}
-		// Register the Aqua desktop backdrop helper in launchd.plist with KeepAlive=true (same as
-		// UserEventAgent-Aqua) so launchd starts it immediately at Aqua session bootstrap instead
-		// of deferring it behind loginwindow's 60-second RunAtLoad / Login Items barrier.
-		if _, err := os.Stat(filepath.Join(root, "Library/Application Support/iDroid/desktop-init.rb")); err == nil {
-			lds["/System/Library/LaunchAgents/dev.idroid.macos.desktop.plist"] = macDesktopAgentSpec()
-		}
 	}
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
@@ -1056,106 +1097,463 @@ func pruneMacLaunchd(root string) error {
 		}
 	}
 
-	laDir := filepath.Join(root, "System/Library/LaunchAgents")
-	laOrig := laDir + ".orig"
-	if _, err := os.Stat(laOrig); os.IsNotExist(err) {
-		if info, err := os.Stat(laDir); err == nil && info.IsDir() {
-			// Re-absorb any plists moved to LaunchAgents.disabled by an earlier build.
-			laDis := laDir + ".disabled"
-			if disEntries, derr := os.ReadDir(laDis); derr == nil {
-				for _, e := range disEntries {
-					_ = os.Rename(filepath.Join(laDis, e.Name()), filepath.Join(laDir, e.Name()))
-				}
-				_ = os.RemoveAll(laDis)
-			}
-			if err := os.Rename(laDir, laOrig); err != nil {
-				return err
-			}
-		}
+	if err := pruneMacLaunchDir(root, "System/Library/LaunchAgents", macCoreAgents, true); err != nil {
+		return err
 	}
-	if origEntries, err := os.ReadDir(laOrig); err == nil {
-		if err := os.RemoveAll(laDir); err != nil {
-			return err
-		}
-		if err := os.MkdirAll(laDir, 0o755); err != nil {
-			return err
-		}
-		for _, e := range origEntries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".plist") {
-				continue
-			}
-			srcPath := filepath.Join(laOrig, e.Name())
-			rawAgent, err := os.ReadFile(srcPath)
-			if err != nil {
-				continue
-			}
-			baseLabel := strings.TrimSuffix(e.Name(), ".plist")
-			if macDisabledDaemons[baseLabel] || macDisabledAgents[baseLabel] {
-				continue
-			}
-			var job map[string]any
-			if _, err := plist.Unmarshal(rawAgent, &job); err != nil || job == nil {
-				continue
-			}
-			label, _ := job["Label"].(string)
-			if macDisabledDaemons[label] || macDisabledAgents[label] {
-				continue
-			}
-			if prog := macJobProgram(job); prog != "" {
-				if _, err := os.Stat(filepath.Join(root, strings.TrimPrefix(prog, "/"))); err != nil {
-					continue
+	if err := pruneMacLaunchDir(root, "Library/Apple/System/Library/LaunchDaemons", macCoreDaemons, false); err != nil {
+		return err
+	}
+	if err := pruneMacLaunchDir(root, "Library/Apple/System/Library/LaunchAgents", macCoreAgents, false); err != nil {
+		return err
+	}
+	return nil
+}
+
+// pruneMacLaunchDir backs up relDir to relDir.orig on first run and rewrites it
+// without disabled jobs and without auto-start keys on non-core jobs.
+func pruneMacLaunchDir(root, relDir string, core map[string]bool, reabsorbDisabled bool) error {
+	dir := filepath.Join(root, relDir)
+	orig := dir + ".orig"
+	if _, err := os.Stat(orig); os.IsNotExist(err) {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			if reabsorbDisabled {
+				// Re-absorb any plists moved to LaunchAgents.disabled by an earlier build.
+				dis := dir + ".disabled"
+				if disEntries, derr := os.ReadDir(dis); derr == nil {
+					for _, e := range disEntries {
+						_ = os.Rename(filepath.Join(dis, e.Name()), filepath.Join(dir, e.Name()))
+					}
+					_ = os.RemoveAll(dis)
 				}
 			}
-			dstPath := filepath.Join(laDir, e.Name())
-			if macCoreAgents[label] || macCoreAgents[baseLabel] {
-				if err := os.WriteFile(dstPath, rawAgent, 0o444); err != nil {
-					return err
-				}
-				continue
-			}
-			delete(job, "RunAtLoad")
-			delete(job, "KeepAlive")
-			delete(job, "LaunchEvents")
-			delete(job, "StartInterval")
-			delete(job, "StartCalendarInterval")
-			outAgent, err := plist.Marshal(job, plist.XMLFormat)
-			if err != nil {
-				continue
-			}
-			if err := os.WriteFile(dstPath, outAgent, 0o444); err != nil {
+			if err := os.Rename(dir, orig); err != nil {
 				return err
 			}
+		}
+	} else if err != nil {
+		return err
+	}
+	origEntries, err := os.ReadDir(orig)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	for _, e := range origEntries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".plist") {
+			continue
+		}
+		srcPath := filepath.Join(orig, e.Name())
+		rawJob, err := os.ReadFile(srcPath)
+		if err != nil {
+			continue
+		}
+		baseLabel := strings.TrimSuffix(e.Name(), ".plist")
+		if macDisabledDaemons[baseLabel] || macDisabledAgents[baseLabel] {
+			continue
+		}
+		var job map[string]any
+		if _, err := plist.Unmarshal(rawJob, &job); err != nil || job == nil {
+			continue
+		}
+		label, _ := job["Label"].(string)
+		if macDisabledDaemons[label] || macDisabledAgents[label] {
+			continue
+		}
+		if prog := macJobProgram(job); prog != "" {
+			if _, err := os.Stat(filepath.Join(root, strings.TrimPrefix(prog, "/"))); err != nil {
+				continue
+			}
+		}
+		dstPath := filepath.Join(dir, e.Name())
+		// Never suppress XProtect security scan definitions in the Library/Apple overlay.
+		if core[label] || core[baseLabel] ||
+			strings.HasPrefix(label, "com.apple.XProtect") ||
+			strings.HasPrefix(baseLabel, "com.apple.XProtect") ||
+			strings.HasPrefix(label, "com.apple.Xprotect") ||
+			strings.HasPrefix(baseLabel, "com.apple.Xprotect") {
+			if err := os.WriteFile(dstPath, rawJob, 0o444); err != nil {
+				return err
+			}
+			continue
+		}
+		delete(job, "RunAtLoad")
+		delete(job, "KeepAlive")
+		delete(job, "LaunchEvents")
+		delete(job, "StartInterval")
+		delete(job, "StartCalendarInterval")
+		outJob, err := plist.Marshal(job, plist.XMLFormat)
+		if err != nil {
+			continue
+		}
+		if err := os.WriteFile(dstPath, outJob, 0o444); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func macDesktopAgentSpec() map[string]any {
-	return map[string]any{
-		"Label":                  "dev.idroid.macos.desktop",
-		"LimitLoadToSessionType": "Aqua",
-		"ProcessType":            "Interactive",
-		"ProgramArguments":       []string{"/usr/bin/ruby", "/Library/Application Support/iDroid/desktop-init.rb"},
-		"KeepAlive":              true,
-		"StandardOutPath":        "/dev/null",
-		"StandardErrorPath":      "/dev/null",
+// removeLegacyMacDesktopBackdrop cleans up the retired Ruby desktop backdrop helper
+// and pre-scaled wallpaper left behind by roots prepared before native WallpaperAgent worked.
+func removeLegacyMacDesktopBackdrop(root string) error {
+	for _, rel := range []string{
+		"System/Library/LaunchAgents/dev.idroid.macos.desktop.plist",
+		"Library/LaunchAgents/dev.idroid.macos.desktop.plist",
+		"Library/Application Support/iDroid/desktop-init.rb",
+		"Library/Application Support/iDroid/wallpaper.jpg",
+	} {
+		if err := os.Remove(filepath.Join(root, rel)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	// Remove the iDroid support directory only if empty.
+	_ = os.Remove(filepath.Join(root, "Library/Application Support/iDroid"))
+	return nil
+}
+
+const (
+	macDefaultUser      = "darwin"
+	macDefaultPassword  = "darwin"
+	macPasswordHint     = "Password: darwin"
+	macLoginHintStamp   = "System/Library/Caches/idroid/login-hint.version"
+	macLoginHintVersion = "1\n"
+)
+
+func plistInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case uint64:
+		if n > math.MaxInt {
+			return 0, false
+		}
+		return int(n), true
+	default:
+		return 0, false
 	}
 }
 
-func installMacDesktopAgent(root string) error {
-	_ = os.Remove(filepath.Join(root, "Library/LaunchAgents/dev.idroid.macos.desktop.plist"))
-	sysAgentPath := filepath.Join(root, "System/Library/LaunchAgents/dev.idroid.macos.desktop.plist")
-	if err := os.MkdirAll(filepath.Dir(sysAgentPath), 0o755); err != nil {
-		return err
+func plistNonEmptyStringSlice(v any) bool {
+	switch s := v.(type) {
+	case []string:
+		for _, item := range s {
+			if item != "" {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range s {
+			if str, ok := item.(string); ok && str != "" {
+				return true
+			}
+		}
 	}
-	b, err := plist.Marshal(macDesktopAgentSpec(), plist.XMLFormat)
+	return false
+}
+
+// macUserMatchesPassword reports whether an OpenDirectory local user plist's
+// SALTED-SHA512-PBKDF2 ShadowHashData matches password.
+func macUserMatchesPassword(userRec map[string]any, password string) bool {
+	var blobs [][]byte
+	switch raw := userRec["ShadowHashData"].(type) {
+	case [][]byte:
+		blobs = raw
+	case []any:
+		for _, item := range raw {
+			if b, ok := item.([]byte); ok {
+				blobs = append(blobs, b)
+			}
+		}
+	}
+	for _, blob := range blobs {
+		var shadow map[string]any
+		if _, err := plist.Unmarshal(blob, &shadow); err != nil || shadow == nil {
+			continue
+		}
+		pbkdf, _ := shadow["SALTED-SHA512-PBKDF2"].(map[string]any)
+		if pbkdf == nil {
+			continue
+		}
+		salt, _ := pbkdf["salt"].([]byte)
+		entropy, _ := pbkdf["entropy"].([]byte)
+		iter, ok := plistInt(pbkdf["iterations"])
+		if !ok || iter <= 0 || iter > 1_000_000 || len(salt) == 0 || len(entropy) == 0 || len(entropy) > 256 {
+			continue
+		}
+		got := pbkdf2SHA512([]byte(password), salt, iter, len(entropy))
+		if subtle.ConstantTimeCompare(got, entropy) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// applyMacLoginHint sets a visible LoginWindow banner (LoginwindowText) and an
+// OpenDirectory password hint for the seeded "darwin" account once per root. It verifies
+// that darwin's password is still "darwin" before touching either file and stamps
+// login-hint.version so changing or clearing the banner later is respected.
+func applyMacLoginHint(root string) error {
+	stampPath := filepath.Join(root, macLoginHintStamp)
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macLoginHintVersion {
+		return nil
+	}
+
+	oldMask := syscall.Umask(0)
+	defer syscall.Umask(oldMask)
+
+	darwinPlist := filepath.Join(root, "private/var/db/dslocal/nodes/Default/users/darwin.plist")
+	rawUser, err := os.ReadFile(darwinPlist)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read darwin.plist: %w", err)
+	}
+	var userRec map[string]any
+	if _, err := plist.Unmarshal(rawUser, &userRec); err != nil || userRec == nil {
+		return fmt.Errorf("decode darwin.plist: %w", err)
+	}
+
+	if macUserMatchesPassword(userRec, macDefaultPassword) {
+		lwPath := filepath.Join(root, "Library/Preferences/com.apple.loginwindow.plist")
+		lwDict := map[string]any{}
+		if rawLW, err := os.ReadFile(lwPath); err != nil {
+			if !os.IsNotExist(err) {
+				return fmt.Errorf("read com.apple.loginwindow.plist: %w", err)
+			}
+		} else {
+			var existing map[string]any
+			if _, err := plist.Unmarshal(rawLW, &existing); err != nil {
+				return fmt.Errorf("decode com.apple.loginwindow.plist: %w", err)
+			}
+			if existing != nil {
+				lwDict = existing
+			}
+		}
+
+		if !plistNonEmptyStringSlice(userRec["hint"]) {
+			userRec["hint"] = []string{macPasswordHint}
+			b, err := plist.Marshal(userRec, plist.BinaryFormat)
+			if err != nil {
+				return err
+			}
+			if err := writeFileAtomicMode(darwinPlist, b, 0o600); err != nil {
+				return err
+			}
+		}
+
+		if _, hasText := lwDict["LoginwindowText"]; !hasText {
+			lwDict["LoginwindowText"] = macPasswordHint
+			if err := os.MkdirAll(filepath.Dir(lwPath), 0o755); err != nil {
+				return err
+			}
+			b, err := plist.Marshal(lwDict, plist.BinaryFormat)
+			if err != nil {
+				return err
+			}
+			if err := writeFileAtomicMode(lwPath, b, 0o644); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(stampPath), 0o755); err != nil {
 		return err
 	}
-	if err := writeFileAtomic(sysAgentPath, b); err != nil {
+	return writeFileAtomic(stampPath, []byte(macLoginHintVersion))
+}
+
+// refreshMacLoginHint applies the default LoginWindow password hint once to an existing macOS root.
+func refreshMacLoginHint(root string) error {
+	if !isMac(root) {
+		return nil
+	}
+	return applyMacLoginHint(root)
+}
+
+const (
+	macDefaultWallpaperRelPath = "System/Library/Desktop Pictures/.wallpapers/Sonoma Horizon/Sonoma Horizon.heic"
+	macDefaultWallpaperURL     = "file:///System/Library/Desktop%20Pictures/.wallpapers/Sonoma%20Horizon/Sonoma%20Horizon.heic"
+	macWallpaperStoreRelPath   = "Users/darwin/Library/Application Support/com.apple.wallpaper/Store/Index.plist"
+	macWallpaperDefaultStamp   = "System/Library/Caches/idroid/wallpaper-default.version"
+	macWallpaperDefaultVersion = "1\n"
+)
+
+func macWallpaperSectionIsLinkedDefault(v any) bool {
+	sec, ok := v.(map[string]any)
+	if !ok || sec == nil {
+		return false
+	}
+	if typ, _ := sec["Type"].(string); typ != "linked" {
+		return false
+	}
+	if _, has := sec["Desktop"]; has {
+		return false
+	}
+	if _, has := sec["Idle"]; has {
+		return false
+	}
+	linked, ok := sec["Linked"].(map[string]any)
+	if !ok || linked == nil {
+		return false
+	}
+	content, ok := linked["Content"].(map[string]any)
+	if !ok || content == nil {
+		return false
+	}
+	choices, ok := content["Choices"].([]any)
+	if !ok || len(choices) != 1 {
+		return false
+	}
+	first, ok := choices[0].(map[string]any)
+	if !ok || first == nil {
+		return false
+	}
+	prov, _ := first["Provider"].(string)
+	return prov == "default"
+}
+
+// macWallpaperStoreIsSystemDefault reports whether Index.plist still selects only
+// macOS's unmodified linked "default" provider (the 4K 10-bit HEVC Aerial video) with
+// no per-Space, per-display, unlinked, or unrecognized customization.
+func macWallpaperStoreIsSystemDefault(raw []byte) bool {
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil || doc == nil {
+		return false
+	}
+	for _, key := range []string{"Spaces", "Displays"} {
+		if v, exists := doc[key]; exists {
+			m, ok := v.(map[string]any)
+			if !ok || len(m) != 0 {
+				return false
+			}
+		}
+	}
+	if !macWallpaperSectionIsLinkedDefault(doc["AllSpacesAndDisplays"]) {
+		return false
+	}
+	if sysDef, exists := doc["SystemDefault"]; exists {
+		if !macWallpaperSectionIsLinkedDefault(sysDef) {
+			return false
+		}
+	}
+	return true
+}
+
+func marshalMacStaticWallpaperIndex() ([]byte, error) {
+	cfg, err := plist.Marshal(map[string]any{
+		"type": "imageFile",
+		"url": map[string]any{
+			"relative": macDefaultWallpaperURL,
+		},
+	}, plist.BinaryFormat)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	choice := map[string]any{
+		"Provider":      "com.apple.wallpaper.choice.image",
+		"Files":         []any{},
+		"Configuration": cfg,
+	}
+	section := map[string]any{
+		"Type": "linked",
+		"Linked": map[string]any{
+			"LastSet": now,
+			"LastUse": now,
+			"Content": map[string]any{
+				"Choices":             []any{choice},
+				"Shuffle":             "$null",
+				"EncodedOptionValues": "$null",
+			},
+		},
+	}
+	return plist.Marshal(map[string]any{
+		"AllSpacesAndDisplays": section,
+		"SystemDefault":        section,
+		"Spaces":               map[string]any{},
+		"Displays":             map[string]any{},
+	}, plist.BinaryFormat)
+}
+
+// applyMacDefaultWallpaper seeds darwin's WallpaperAgent store with the built-in static
+// Sonoma Horizon HEIC image once per root so login avoids software-decoding the default
+// 4K 10-bit HEVC Aerial video (which stalls wallpaper rendering and burns CPU). Any
+// wallpaper already chosen by the user is preserved, and the version stamp guarantees
+// later user changes are never overwritten.
+func applyMacDefaultWallpaper(root string) error {
+	oldMask := syscall.Umask(0)
+	defer syscall.Umask(oldMask)
+
+	stampPath := filepath.Join(root, macWallpaperDefaultStamp)
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macWallpaperDefaultVersion {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(root, macDefaultWallpaperRelPath)); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
 		return err
 	}
-	return os.Chmod(sysAgentPath, 0o444)
+	if info, err := os.Stat(filepath.Join(root, "Users", macDefaultUser)); err != nil || !info.IsDir() {
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+
+	indexPath := filepath.Join(root, macWallpaperStoreRelPath)
+	writeStatic := false
+	raw, err := os.ReadFile(indexPath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		writeStatic = true
+	} else if macWallpaperStoreIsSystemDefault(raw) {
+		writeStatic = true
+	}
+
+	if writeStatic {
+		appSupport := filepath.Join(root, "Users", macDefaultUser, "Library/Application Support/com.apple.wallpaper")
+		if err := os.MkdirAll(appSupport, 0o755); err != nil {
+			return err
+		}
+		storeDir := filepath.Join(appSupport, "Store")
+		if err := os.MkdirAll(storeDir, 0o700); err != nil {
+			return err
+		}
+		b, err := marshalMacStaticWallpaperIndex()
+		if err != nil {
+			return err
+		}
+		if err := writeFileAtomicMode(indexPath, b, 0o600); err != nil {
+			return err
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(stampPath), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomicMode(stampPath, []byte(macWallpaperDefaultVersion), 0o644)
+}
+
+// refreshMacDefaultWallpaper upgrades an existing macOS root's default Aerial wallpaper
+// to the static Sonoma Horizon picture once while preserving any user-chosen wallpaper.
+func refreshMacDefaultWallpaper(root string) error {
+	if !isMac(root) {
+		return nil
+	}
+	return applyMacDefaultWallpaper(root)
 }
 
 // ensureMacFramebufferPrefs sets software cursor + 8-bit BGRA framebuffer keys without
@@ -1234,6 +1632,30 @@ func sealMacSystemFiles(root string) error {
 	return nil
 }
 
+// SecurityAgent prefers DefaultDesktop.heic over DefaultBackground.jpg. Decoding
+// the stock aerial can block in VideoToolbox XPC while ImageIO holds a lock
+// needed for the first login frame. Keep both images and set aside only the
+// stock selector when the firmware also supplies the matching JPEG.
+func preferMacLoginJPEG(root string) error {
+	const aerial = "/System/Library/Wallpapers/.default/DefaultAerial"
+	dir := filepath.Join(root, "System/Library/CoreServices")
+	heic := filepath.Join(dir, "DefaultDesktop.heic")
+	if target, _ := os.Readlink(heic); target != aerial+".heic" {
+		return nil
+	}
+	if target, _ := os.Readlink(filepath.Join(dir, "DefaultBackground.jpg")); target != aerial+".jpg" {
+		return nil
+	}
+	if st, err := os.Lstat(filepath.Join(root, aerial+".jpg")); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+		return nil
+	}
+	backup := heic + ".idroid-original"
+	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
+		return err
+	}
+	return os.Rename(heic, backup)
+}
+
 // prepareMacOSData initializes a macOS root extracted from an IPSW so it boots directly to the
 // macOS LoginWindow and Aqua desktop for user "darwin" (password "darwin").
 func prepareMacOSData(root string) error {
@@ -1242,9 +1664,9 @@ func prepareMacOSData(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
-	// 1. Seed Data volume templates (/private, /Library, /Users) from SSV.
+	// 1. Seed Data volume templates (/Applications, /private, /Library, /Users) from SSV.
 	tmpl := filepath.Join(root, "System/Library/Templates/Data")
-	for _, sub := range []string{"private", "Library", "Users"} {
+	for _, sub := range []string{"Applications", "private", "Library", "Users"} {
 		src := filepath.Join(tmpl, sub)
 		if info, err := os.Stat(src); err == nil && info.IsDir() {
 			if err := copyTreeIfMissing(src, filepath.Join(root, sub)); err != nil {
@@ -1258,6 +1680,7 @@ func prepareMacOSData(root string) error {
 		".resolve",
 		"System/Volumes/Data",
 		"System/Volumes/Preboot/Cryptexes/OS",
+		"System/Volumes/Preboot/Cryptexes/App",
 		"System/Volumes/VM",
 		"System/Library/Caches/idroid",
 		"System/Library/LaunchAgents",
@@ -1282,7 +1705,6 @@ func prepareMacOSData(root string) error {
 		"Library/LaunchAgents",
 		"Library/LaunchDaemons",
 		"Library/Preferences/FeatureFlags/Domain",
-		"Library/Application Support/iDroid",
 		"Volumes",
 	}
 	for _, d := range dirs {
@@ -1290,8 +1712,14 @@ func prepareMacOSData(root string) error {
 			return err
 		}
 	}
-	// launchd refuses plists whose parent hierarchy is group- or world-writable when SIP is engaged.
-	for _, d := range []string{"", ".resolve", "System", "System/Library", "System/Library/xpc", "Library", "private", "private/var", "private/var/db", "Users"} {
+	// launchd refuses plists whose parent hierarchy is group- or world-writable when SIP is engaged,
+	// and non-root users need execute permission on Preboot/Cryptexes to launch Safari and WebKit.
+	for _, d := range []string{
+		"", ".resolve", "System", "System/Library", "System/Library/xpc",
+		"System/Volumes", "System/Volumes/Preboot", "System/Volumes/Preboot/Cryptexes",
+		"System/Volumes/Preboot/Cryptexes/OS", "System/Volumes/Preboot/Cryptexes/App",
+		"Library", "private", "private/var", "private/var/db", "Users",
+	} {
 		_ = os.Chmod(filepath.Join(root, d), 0o755)
 	}
 	for _, d := range []string{"private/tmp", "private/var/tmp"} {
@@ -1367,13 +1795,14 @@ func prepareMacOSData(root string) error {
 		"\t<key>failedLoginTimestamp</key>\n\t<integer>0</integer>\n" +
 		"</dict>\n</plist>\n")
 	userRec := map[string]any{
-		"name":                  []string{"darwin"},
+		"name":                  []string{macDefaultUser},
 		"realname":              []string{"Darwin"},
 		"uid":                   []string{"501"},
 		"gid":                   []string{"20"},
 		"home":                  []string{"/Users/darwin"},
 		"shell":                 []string{"/bin/zsh"},
 		"passwd":                []string{"********"},
+		"hint":                  []string{macPasswordHint},
 		"generateduid":          []string{"DAC00501-0000-4000-8000-000000000501"},
 		"record_daemon_version": []string{"10070000"},
 		"authentication_authority": []string{
@@ -1387,6 +1816,9 @@ func prepareMacOSData(root string) error {
 		return err
 	}
 	_ = os.Chmod(darwinPlist, 0o600)
+	if err := applyMacLoginHint(root); err != nil {
+		return err
+	}
 
 	// 4. First-login preferences (seeded only when absent so re-running fwprep data preserves
 	// user password, login settings, and Dock customizations), plus repeatable system flags.
@@ -1423,6 +1855,7 @@ func prepareMacOSData(root string) error {
 	}
 
 	dockApps := [][2]string{
+		{"Safari", "file:///Applications/Safari.app"},
 		{"Terminal", "file:///System/Applications/Utilities/Terminal.app"},
 		{"TextEdit", "file:///System/Applications/TextEdit.app"},
 		{"Calculator", "file:///System/Applications/Calculator.app"},
@@ -1482,8 +1915,15 @@ func prepareMacOSData(root string) error {
 	if err := ensureMacFramebufferPrefs(root); err != nil {
 		return err
 	}
+	if err := applyMacDefaultWallpaper(root); err != nil {
+		return err
+	}
 
-	// 5. Desktop volume icon, pre-scaled wallpaper, and Aqua backdrop helper.
+	if err := preferMacLoginJPEG(root); err != nil {
+		return err
+	}
+
+	// 5. Desktop volume icon.
 	icnsSrc := filepath.Join(root, "System/Library/Extensions/IOStorageFamily.kext/Contents/Resources/Internal.icns")
 	if _, err := os.Stat(icnsSrc); err == nil {
 		for _, dst := range []string{"System/Volumes/Data/.VolumeIcon.icns", ".VolumeIcon.icns"} {
@@ -1492,29 +1932,12 @@ func prepareMacOSData(root string) error {
 		}
 	}
 
-	wpSrc := filepath.Join(root, "System/Library/Wallpapers/.default/DefaultAerial.jpg")
-	wpDst := filepath.Join(root, "Library/Application Support/iDroid/wallpaper.jpg")
-	if _, err := os.Stat(wpSrc); err == nil {
-		if prescaleWallpaper(wpSrc, wpDst, 2340, 1080) == nil {
-			_ = os.Chmod(wpDst, 0o644)
-		}
-	}
-
-	desktopScript := filepath.Join(root, "Library/Application Support/iDroid/desktop-init.rb")
-	if err := os.WriteFile(desktopScript, []byte(macDesktopInitRuby), 0o755); err != nil {
-		return err
-	}
-	_ = os.Chmod(desktopScript, 0o755)
-
 	// Remove postfixsetup shell script job from the Data volume template (not needed in guest).
 	_ = os.Remove(filepath.Join(root, "Library/LaunchDaemons/com.apple.postfixsetup.plist"))
 
 	// 6. Prune unavailable hardware/cloud Apple daemons and user LaunchAgents offline,
-	// install the desktop backdrop agent atomically, and seal System backing files.
-	if err := pruneMacLaunchd(root); err != nil {
-		return err
-	}
-	if err := installMacDesktopAgent(root); err != nil {
+	// and seal System backing files.
+	if err := applyMacLaunchdPruning(root); err != nil {
 		return err
 	}
 	return sealMacSystemFiles(root)
@@ -1557,7 +1980,7 @@ func repairMacOSData(root string) error {
 		"private/var/log", "private/var/db/com.apple.xpc.launchd",
 		"Library", "Library/Keychains", "Library/LaunchAgents", "Library/LaunchDaemons",
 		"Library/Preferences", "Library/Preferences/FeatureFlags", "Library/Preferences/FeatureFlags/Domain",
-		"Library/Application Support", "Library/Application Support/iDroid",
+		"Library/Application Support",
 		"Users", "Users/Shared", "Users/darwin", "Users/darwin/Desktop", "Users/darwin/Documents",
 		"Users/darwin/Downloads", "Users/darwin/Library", "Users/darwin/Library/Preferences",
 		"Users/darwin/Library/Caches",
@@ -1588,28 +2011,26 @@ func repairMacOSData(root string) error {
 	if err := ensureMacFramebufferPrefs(root); err != nil {
 		return err
 	}
+	if err := applyMacDefaultWallpaper(root); err != nil {
+		return err
+	}
 	for _, p := range []string{
 		"Library/Preferences/FeatureFlags/Domain/MenuBar.plist",
 		"Library/Preferences/FeatureFlags/Domain/IconServices.plist",
 		"Library/Preferences/FeatureFlags/Domain/NeptuneWallpaper.plist",
-		"Library/Application Support/iDroid/wallpaper.jpg",
 		"Users/darwin/Library/Preferences/loginwindow.plist",
 		"Users/darwin/Library/Preferences/com.apple.loginwindow.plist",
 		"Users/darwin/Library/Preferences/com.apple.SetupAssistant.plist",
 	} {
 		_ = os.Chmod(filepath.Join(root, p), 0o644)
 	}
-	_ = os.Chmod(filepath.Join(root, "Library/Application Support/iDroid/desktop-init.rb"), 0o755)
 	_ = os.Chmod(filepath.Join(root, "private/var/db/dslocal/nodes/Default/users/darwin.plist"), 0o600)
 	_ = os.Chmod(filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.dock.plist"), 0o600)
 
 	_ = os.Remove(filepath.Join(root, "Library/LaunchDaemons/com.apple.postfixsetup.plist"))
 
 	if _, err := os.Stat(filepath.Join(root, "System/Library/xpc/launchd.plist")); err == nil {
-		if err := pruneMacLaunchd(root); err != nil {
-			return err
-		}
-		if err := installMacDesktopAgent(root); err != nil {
+		if err := applyMacLaunchdPruning(root); err != nil {
 			return err
 		}
 	}

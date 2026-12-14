@@ -42,16 +42,11 @@ final class Setup {
     static long storageNeededLocal(Context c) {
         return storageNeededWhole(c) - FirmwareDownload.total(c);
     }
-    /**
-     * Less memory than an 8 GB device reports (part of it is the kernel's and the GPU's):
-     * some 8 GB phones (e.g. Galaxy S23, SM-S911B) report ~6.91 GiB usable to Android, while
-     * 6 GB phones stay below 6 GiB (matching SetupActivity's sold-size rounding).
-     */
-    static final long MEMORY_RECOMMENDED = (6L << 30) + 1;
+
     /** The processor's features ikernel needs (README): LSE atomics. */
     private static final String[] CPU_REQUIRED = {"atomics"};
     /** Those it can do without: rewritten in the shared cache, the rest done in software. */
-    private static final String[] CPU_EMULATED = {"lrcpc", "jscvt", "paca", "pacg"};
+    private static final String[] CPU_EMULATED = {"lrcpc", "jscvt", "paca", "pacg", "sha3"};
 
     private Setup() { }
 
@@ -105,7 +100,7 @@ final class Setup {
         final String missingRequired;
         /** The features done without, or null. */
         final String emulated;
-        /** Pointer authentication: its keys need Linux 5.13. null where it cannot be read. */
+        /** Whether key control is needed. Null if the CPU features could not be read. */
         final Boolean pauth;
 
         CpuCheck(String missingRequired, String emulated, Boolean pauth) {
@@ -146,17 +141,16 @@ final class Setup {
     }
 
     /**
-     * The Linux release ikernel needs, as 5.x: 5.13 where the processor has pointer
-     * authentication (PR_PAC_SET_ENABLED_KEYS turns its keys off), 5.10 otherwise: what else
-     * ikernel uses is older (pidfd_getfd, 5.6, with a fallback). Unknown counts as 5.13:
-     * that is the version the fallback below needs. Not tried below 6.1.
+     * Without PAuth, 4.19 has MAP_FIXED_NOREPLACE and ikernel can run without pidfds.
+     * Otherwise the kernel needs PAC key control. When CPU features are unknown, use
+     * the upstream version as the fallback if the probe fails.
      */
-    static int kernelMinor(Boolean pauth) {
-        return Boolean.FALSE.equals(pauth) ? 10 : 13;
+    static String kernelMinVersion(Boolean pauth) {
+        return Boolean.FALSE.equals(pauth) ? "4.19" : "5.13";
     }
 
     static boolean kernelOk(Boolean pauth) {
-        if (Boolean.FALSE.equals(pauth)) return kernelVersionOk(kernelMinor(false));
+        if (Boolean.FALSE.equals(pauth)) return kernelVersionOk(kernelRelease(), 4, 19);
         // 5.13+, or a kernel with the prctl backported (Android 5.10 GKI). No key is
         // selected, so this process's key state does not change.
         try {
@@ -166,15 +160,15 @@ final class Setup {
             // Where the features could not be read, a failed probe is not proof of a PAuth
             // CPU: a non-PAuth 5.13 kernel passes this probe with EINVAL too. Keep the
             // version fallback there; a known-PAuth CPU with no prctl is a real failure.
-            return pauth == null && kernelVersionOk(kernelMinor(true));
+            return pauth == null && kernelVersionOk(kernelRelease(), 5, 13);
         }
     }
 
-    private static boolean kernelVersionOk(int minor) {
-        String[] v = kernelRelease().split("[.-]");
+    static boolean kernelVersionOk(String release, int minMajor, int minMinor) {
+        String[] v = release.split("[.-]");
         try {
-            int major = Integer.parseInt(v[0]), vminor = Integer.parseInt(v[1]);
-            return major > 5 || (major == 5 && vminor >= minor);
+            int major = Integer.parseInt(v[0]), minor = Integer.parseInt(v[1]);
+            return major > minMajor || (major == minMajor && minor >= minMinor);
         } catch (RuntimeException e) {
             return true;
         }

@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -115,6 +116,15 @@ int main() {
   }
 
   check(symlink("reg", lnk) == 0, "create symlink");
+  int flags = darwin::O_SYMLINK_ | darwin::O_NONBLOCK_;
+  int fd = open(reg, darwin::open_flags_to_linux(flags, reg));
+  check(fd >= 0 && fsetxattr(fd, "user.probe", "1", 1, 0) == 0 && fremovexattr(fd, "user.probe") == 0,
+        "O_SYMLINK allows descriptor xattrs on a regular file");
+  if (fd >= 0) close(fd);
+  fd = open(lnk, darwin::open_flags_to_linux(flags, lnk));
+  struct stat st;
+  check(fd >= 0 && fstat(fd, &st) == 0 && S_ISLNK(st.st_mode), "O_SYMLINK opens the link itself");
+  if (fd >= 0) close(fd);
   check(darwin::set_owner(lnk, -1, 0, 1, false) == 0, "set_owner(nofollow) on symlink");
   check(darwin::set_guest_flags(lnk, -1, 0x20, false) == 0, "set_guest_flags(nofollow) on symlink");
 

@@ -9,18 +9,14 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
-
-#ifndef __NR_pidfd_open
-#define __NR_pidfd_open 434
-#endif
 
 #include <atomic>
 #include <cerrno>
@@ -37,8 +33,10 @@
 
 #include "battery.h"
 #include "log.h"
+#include "pidfd.h"
 #include "shm.h"
 #include "torch.h"
+#include "wifi.h"
 
 namespace idroid::hostlink {
 
@@ -50,6 +48,8 @@ namespace {
 constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
 constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
+constexpr uint32_t kTrackpadMagic = 0x50544449;  // 'IDTP'
+constexpr uint32_t kPointerMagic = 0x54504449;  // 'IDPT'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
@@ -118,8 +118,15 @@ void* touch_main(void* arg) {
     memcpy(w, pkt + 4, 16);
     Input in{};
     in.source = fd;
-    if (magic == kTouchMagic) {
-      in.kind = Input::kTouch;
+    if (magic == kTouchMagic || magic == kTrackpadMagic) {
+      in.kind = magic == kTouchMagic ? Input::kTouch : Input::kTrackpad;
+      in.a = w[0];
+      in.b = w[1];
+      memcpy(&in.x, &w[2], 4);
+      memcpy(&in.y, &w[3], 4);
+      in.time_ns = at;
+    } else if (magic == kPointerMagic) {
+      in.kind = Input::kPointer;
       in.a = w[0];
       in.b = w[1];
       memcpy(&in.x, &w[2], 4);
@@ -149,6 +156,7 @@ void* touch_main(void* arg) {
     } else if (magic == kWheelMagic) {
       in.kind = Input::kWheel;
       memcpy(&in.y, &w[0], 4);
+      memcpy(&in.x, &w[1], 4);
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;
@@ -433,6 +441,72 @@ void* battery_main(void*) {
   std::lock_guard<std::mutex> hold(g_battery_fds_lock);
   close(ls);
   g_battery_listener = -1;
+  return nullptr;
+}
+
+// ---- Wi-Fi ----
+
+constexpr uint32_t kWifiMagic = 0x46574449;  // 'IDWF'
+std::mutex g_wifi_fds_lock;
+int g_wifi_listener = -1;
+int g_wifi_client = -1;
+
+bool valid_wifi_report(const wifi::Report& r) {
+  return (r.powered == 0 || r.powered == 1) &&
+         (r.associated == 0 || r.associated == 1) &&
+         r.ssid_len <= 32 &&
+         r.security <= wifi::kSecEap;
+}
+
+void read_wifi_client(int fd) {
+  uint8_t record[4 + sizeof(wifi::Report)];
+  size_t have = 0;
+  while (true) {
+    ssize_t r = recv(fd, record + have, sizeof record - have, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    have += static_cast<size_t>(r);
+    if (have < sizeof record) continue;
+    have = 0;
+    uint32_t magic;
+    memcpy(&magic, record, 4);
+    if (magic != kWifiMagic) break;
+    wifi::Report reading;
+    memcpy(&reading, record + 4, sizeof reading);
+    if (valid_wifi_report(reading)) wifi::report(reading);
+  }
+}
+
+void* wifi_main(void*) {
+  const int ls = g_wifi_listener;
+  const uid_t uid = getuid();
+  while (true) {
+    pollfd ready{ls, POLLIN, 0};
+    if (poll(&ready, 1, -1) < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    int fd;
+    {
+      std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
+      fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      if (fd < 0) {
+        if (errno == EINTR || errno == EAGAIN) continue;
+        break;
+      }
+      g_wifi_client = fd;
+    }
+    ucred peer{};
+    socklen_t len = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid)
+      read_wifi_client(fd);
+    std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
+    close(fd);
+    g_wifi_client = -1;
+  }
+  std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
+  close(ls);
+  g_wifi_listener = -1;
   return nullptr;
 }
 
@@ -948,6 +1022,39 @@ void battery_after_fork(bool child) {
   g_battery_fds_lock.unlock();
 }
 
+void serve_wifi_client(int fd) { read_wifi_client(fd); }
+
+bool serve_wifi(const char* path) {
+  int fd = listen_unix(path, "wifi");
+  if (fd < 0) return false;
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  g_wifi_listener = fd;
+  int err = create_host_thread(&t, &attr, wifi_main, nullptr);
+  pthread_attr_destroy(&attr);
+  if (err != 0) {
+    logf("ikernel: wifi link: cannot start listener: errno %d", err);
+    close(fd);
+    g_wifi_listener = -1;
+    unlink(path);
+    return false;
+  }
+  return true;
+}
+
+void wifi_before_fork() { g_wifi_fds_lock.lock(); }
+
+void wifi_after_fork(bool child) {
+  if (child) {
+    if (g_wifi_client >= 0) close(g_wifi_client);
+    if (g_wifi_listener >= 0) close(g_wifi_listener);
+    g_wifi_client = g_wifi_listener = -1;
+  }
+  g_wifi_fds_lock.unlock();
+}
+
 bool serve_torch(const char* path) {
   int fd = listen_unix(path, "torch");
   if (fd < 0) return false;
@@ -1013,20 +1120,20 @@ bool TorchSession::sync_owner_watch(uint32_t op, int32_t owner_pid) {
   }
   if (owner_pid == watched_pid && owner_pidfd >= 0) return true;
   clear_owner_watch();
-  int pfd = -1;
-  int pfd_err = 0;
-  {
+  if (allow_pidfd) {
     std::lock_guard<std::mutex> hold(g_torch_fds_lock);
-    pfd = static_cast<int>(syscall(__NR_pidfd_open, static_cast<pid_t>(owner_pid), 0u));
+    int pfd = pidfd::open(owner_pid);
     if (pfd >= 0) {
       owner_pidfd = pfd;
       if (ls >= 0 && ls == g_torch_listener) g_torch_owner_pidfd = pfd;
       watched_pid = owner_pid;
-    } else {
-      pfd_err = errno;
+      return true;
     }
+    if (errno == ENOSYS) allow_pidfd = false;
   }
-  if (pfd < 0 && pfd_err == ESRCH) {
+  // Without pidfds, the regular reaper releases the owner. Also catch an
+  // already reaped owner when resyncing the link.
+  if (kill(owner_pid, 0) < 0 && errno == ESRCH) {
     torch::release_process(owner_pid);
     return false;
   }

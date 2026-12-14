@@ -25,8 +25,15 @@
 // This is an ordinary session. Try every thread first, even on devices that advertise a
 // smaller limit for graphics pipeline sessions. Some devices refuse the full set (47 threads
 // on a OnePlus CPH2651) but accept the advertised count (5). After a refusal, try that count if
-// smaller, then halve down to one. Prefer the thread reporting the frame and the host's own
-// threads to the library's workers.
+// smaller, then halve down to one. Prefer the thread reporting the frame, then the frame-critical
+// pipeline threads (`reims-vgpu.wind`, `m2v-submit`, `m2v-complete`, `gpu-service`,
+// `display-link`), then the host's own threads, then the library's background workers (its
+// shader compile pool): under a cap of five the window thread must not fall behind them.
+//
+// Never hand over more than 32 ids, however many threads there are: a refusal is recoverable,
+// but one vendor's powerhal copies the ids into a 128-byte field (32 ids) without checking the
+// count first, and a session of 45 overflowed it into a host kernel panic (#983). Over 32 the
+// preferred order is tried truncated, and a refusal still falls back as below.
 //
 // Guest processes come and go with their threads. Scan at most once every two seconds and
 // retry only when the full set changes, including after a refusal. API 34 can update a live
@@ -58,13 +65,18 @@ class FrameHint {
   using MaxThreads = int (*)(void* manager);
 
  public:
-  // The hint service's functions, this process's threads and clock, and which of those threads
-  // are the library's: the platform's below, a test's where it gives them.
+  // What a thread is, for the fallback ranking: the window that draws the frame, a thread
+  // that carries the frame through translation or display, the host's other threads, and the
+  // library's background workers.
+  enum class ThreadKind { kWindow, kFrame, kHost, kLibrary };
+
+  // The hint service's functions, this process's threads and clock, and what each of those
+  // threads is: the platform's below, a test's where it gives them.
   struct Seams {
     std::vector<int32_t> (*threads)() = nullptr;
     int64_t (*now)() = nullptr;
     int32_t (*self)() = nullptr;
-    bool (*library_thread)(int32_t tid) = nullptr;
+    ThreadKind (*thread_kind)(int32_t tid) = nullptr;
     CreateSession create = nullptr;
     UpdateTarget update_target = nullptr;
     ReportActual report = nullptr;
@@ -109,13 +121,15 @@ class FrameHint {
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
   static constexpr int64_t kIdleGapNs = 250000000;
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
+  // The most ids a session is ever handed (see the header): a vendor field of 128 bytes.
+  static constexpr size_t kMaxSessionThreads = 32;
 
   // What a test leaves out: the platform's own.
   void defaults() {
     if (!seams_.threads) seams_.threads = &FrameHint::process_threads;
     if (!seams_.now) seams_.now = &FrameHint::now_ns;
     if (!seams_.self) seams_.self = &FrameHint::self_tid;
-    if (!seams_.library_thread) seams_.library_thread = &FrameHint::library_thread;
+    if (!seams_.thread_kind) seams_.thread_kind = &FrameHint::thread_kind;
   }
 
   static int64_t now_ns() {
@@ -126,17 +140,29 @@ class FrameHint {
 
   static int32_t self_tid() { return static_cast<int32_t>(syscall(SYS_gettid)); }
 
-  // Whether `tid` is one of the library's threads, which wait on the host's calls: its compile
-  // pool's and queues' (`reims-vgpu.*`, cut to the 15 bytes a thread's name keeps).
-  static bool library_thread(int32_t tid) {
+  static bool thread_comm(int32_t tid, char (&comm)[64]) {
     char path[48];
     snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
-    char comm[16] = {};
     const int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     const ssize_t n = read(fd, comm, sizeof comm - 1);
     close(fd);
-    return n > 0 && strncmp(comm, "reims-vgpu", 10) == 0;
+    return n > 0;
+  }
+
+  // What `tid` is, from one comm read: `reims-vgpu.wind` draws the window; the translator's
+  // submit and completion threads and this host's service and display threads carry the frame;
+  // the rest of the library's threads wait on the host's calls (its compile pool and queues,
+  // cut to the 15 bytes a thread's name keeps).
+  static ThreadKind thread_kind(int32_t tid) {
+    char comm[64] = {};
+    if (!thread_comm(tid, comm)) return ThreadKind::kHost;
+    if (strncmp(comm, "reims-vgpu.wind", 15) == 0) return ThreadKind::kWindow;
+    if (strncmp(comm, "m2v-submit", 10) == 0 || strncmp(comm, "m2v-complete", 12) == 0 ||
+        strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0)
+      return ThreadKind::kFrame;
+    if (strncmp(comm, "reims-vgpu", 10) == 0) return ThreadKind::kLibrary;
+    return ThreadKind::kHost;
   }
 
   // Whether the hint service's functions and manager are here: looked up once.
@@ -185,10 +211,13 @@ class FrameHint {
     return tids;
   }
 
-  // Rank threads only on fallback. Within each group keep current members ahead of new
+  // Rank threads only on fallback: the thread reporting the frame, the window thread that
+  // draws it, the other frame-critical pipeline threads, the host's other threads, then the
+  // library's background workers. Within each group keep current members ahead of new
   // arrivals, so a new host thread can replace a library worker without displacing a peer.
   std::vector<int32_t> preferred() const {
-    std::vector<int32_t> held_host, fresh_host, held_library, fresh_library;
+    std::vector<int32_t> held_window, fresh_window, held_frame, fresh_frame, held_host,
+        fresh_host, held_library, fresh_library;
     std::vector<int32_t> chosen;
     const int32_t self = seams_.self();
     for (int32_t tid : all_) {
@@ -197,12 +226,25 @@ class FrameHint {
         continue;
       }
       const bool held = std::binary_search(tids_.begin(), tids_.end(), tid);
-      if (seams_.library_thread(tid))
-        (held ? held_library : fresh_library).push_back(tid);
-      else
-        (held ? held_host : fresh_host).push_back(tid);
+      std::vector<int32_t>* list = nullptr;
+      switch (seams_.thread_kind(tid)) {
+        case ThreadKind::kWindow:
+          list = held ? &held_window : &fresh_window;
+          break;
+        case ThreadKind::kFrame:
+          list = held ? &held_frame : &fresh_frame;
+          break;
+        case ThreadKind::kLibrary:
+          list = held ? &held_library : &fresh_library;
+          break;
+        case ThreadKind::kHost:
+          list = held ? &held_host : &fresh_host;
+          break;
+      }
+      list->push_back(tid);
     }
-    for (const auto* list : {&held_host, &fresh_host, &held_library, &fresh_library})
+    for (const auto* list : {&held_window, &fresh_window, &held_frame, &fresh_frame, &held_host,
+                             &fresh_host, &held_library, &fresh_library})
       chosen.insert(chosen.end(), list->begin(), list->end());
     return chosen;
   }
@@ -234,17 +276,23 @@ class FrameHint {
     }
 
     size_t n = all_.size();
-    if (try_threads(all_, n)) return;
+    std::vector<int32_t> ranked;
+    if (n > kMaxSessionThreads) {
+      ranked = preferred();
+      n = kMaxSessionThreads;
+      if (try_threads(ranked, n)) return;
+    } else if (try_threads(all_, n)) return;
+    const size_t first = n;  // the largest count actually handed over, for the refusal line
     if (n > 1) {
+      if (ranked.empty()) ranked = preferred();
       const size_t cap = platform_limit();
-      const auto ranked = preferred();
       while (n > 1) {
         n = cap && cap < n ? cap : (n + 1) / 2;
         if (try_threads(ranked, n)) return;
       }
     }
     if (!session_) tids_.clear();
-    refused(all_.size());
+    refused(first);
   }
 
   // The log's one line for a refused session, for as long as none is taken.

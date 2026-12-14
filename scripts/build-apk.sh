@@ -70,14 +70,14 @@ if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.
   fi
   (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
     lib/arm64-v8a/libreims_vgpu_compile.so $GPU_ASSETS)
-  # Turnip and what loads it (scripts/build-gpu.sh driver), which the host takes where the
-  # device's own driver is below the floor (app/src/.../Gpu.java), with their licenses.
-  if [ -f build/gpu/driver/libvulkan_freedreno.so ]; then
+  # Turnip / PanVK and what loads them (scripts/build-gpu.sh driver), which the host takes where
+  # the device's own driver is below the floor (app/src/.../Gpu.java), with their licenses.
+  if [ -f build/gpu/driver/libvulkan_freedreno.so ] || [ -f build/gpu/driver/libvulkan_panfrost.so ]; then
     cp build/gpu/driver/*.so "$O/lib/arm64-v8a/"
     DRIVER_LIBS="$(cd build/gpu/driver && ls *.so | sed 's|^|lib/arm64-v8a/|')"
     (cd "$O" && zip -q base.apk $DRIVER_LIBS)
   else
-    echo "build-apk.sh: no build/gpu/driver: no Turnip where the device's driver is below the floor"
+    echo "build-apk.sh: no build/gpu/driver: no bundled Mesa driver where the device's driver is below the floor"
   fi
 else
   echo "build-apk.sh: no build/gpu: the app will draw on the CPU"
@@ -93,7 +93,13 @@ if command -v go >/dev/null; then
   MODS="$(go env GOMODCACHE)"
   mkdir -p "$O/assets"
   {
-    echo "== Go $(go env GOVERSION)"; cat "$(go env GOROOT)/LICENSE"; echo
+    echo "== Go $(go env GOVERSION)"
+    go_lic=""
+    for cand in "$(go env GOROOT)/LICENSE" /usr/share/licenses/golang/LICENSE /usr/share/doc/golang/copyright; do
+      if [ -f "$cand" ]; then go_lic="$cand"; break; fi
+    done
+    if [ -n "$go_lic" ]; then cat "$go_lic"; else echo "(Go BSD-3-Clause license: https://go.dev/LICENSE)"; fi
+    echo
     go version -m build/android/fwprep | awk '$1 == "dep" { print $2, $3 }' | while read -r mod ver; do
       dir="$MODS/$(echo "$mod" | sed 's/[A-Z]/!&/g' | tr 'A-Z' 'a-z')@$ver"
       lic="$(ls "$dir"/LICENSE* "$dir"/LICENCE* "$dir"/COPYING* "$dir"/UNLICENSE* 2>/dev/null | head -1)"
@@ -128,6 +134,13 @@ if [ -f build/guest-audio/iDroidAudio.driver/iDroidAudio ]; then
 else
   echo "build-apk.sh: no build/guest-audio: iOS will have no sound device"
 fi
+if [ -f build/guest-audio-mac/iDroidAudio.driver/Contents/MacOS/iDroidAudio ]; then
+  mkdir -p "$O/assets/audio-mac"
+  cp -R build/guest-audio-mac/iDroidAudio.driver "$O/assets/audio-mac/"
+  (cd "$O" && zip -q -r base.apk assets/audio-mac)
+else
+  echo "build-apk.sh: no build/guest-audio-mac: macOS will have no sound device"
+fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
 mkdir -p "$O/assets/daemons"
 for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns; do
@@ -138,10 +151,17 @@ for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns; 
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
-if [ -d build/guest-installer/clip ]; then
-  mkdir -p "$O/assets/clip"
-  cp -R build/guest-installer/clip/Payload "$O/assets/clip/"
-  (cd "$O" && zip -q -r base.apk assets/clip)
+if [ -f build/guest-dns/idroid-dns-mac ]; then
+  mkdir -p "$O/assets/daemons-mac"
+  cp build/guest-dns/idroid-dns-mac "$O/assets/daemons-mac/idroid-dns"
+  (cd "$O" && zip -q -r base.apk assets/daemons-mac)
+else
+  echo "build-apk.sh: no build/guest-dns/idroid-dns-mac"
+fi
+if [ -d build/guest-installer/share ]; then
+  mkdir -p "$O/assets/share"
+  cp -R build/guest-installer/share/Payload "$O/assets/share/"
+  (cd "$O" && zip -q -r base.apk assets/share)
 fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"

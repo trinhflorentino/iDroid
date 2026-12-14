@@ -16,7 +16,10 @@
 // as user apps. Apps encrypted by the App Store (FairPlay) are refused: nothing here can
 // decrypt them. Unsigned arm64 Mach-O binaries in the bundle are given an ad-hoc code
 // signature (LC_CODE_SIGNATURE), because dyld refuses unsigned code even though ikernel
-// accepts any signature.
+// accepts any signature. The main executables among them (the app's, its extensions') are
+// signed as a development signature would sign them, with a team and the entitlements
+// that make TEAM.BUNDLE_ID their keychain access group: securityd refuses keychain calls
+// from a client whose entitlements name no access group (errSecMissingEntitlement).
 //
 // It also tells the app when the Home Screen is up (SpringBoard has finished starting, its
 // Apple logo boot screen gone): it writes kHomeReady, which the app watches (HomeReady.java)
@@ -35,6 +38,7 @@
 #include "adhoc_sign.h"
 #import "install_transaction.h"
 #import "install_registration.h"
+#import "network_check.h"
 
 @interface LSApplicationWorkspace : NSObject
 + (instancetype)defaultWorkspace;
@@ -165,24 +169,49 @@ static BOOL completedInstall(NSString* entry) {
          !strncmp(buf, "failed\n", 7) || !strncmp(buf, "restored\n", 9);
 }
 
-// The signing identifier for a Mach-O at `path`: its parent bundle's CFBundleIdentifier if
-// an Info.plist sits beside it (cached per directory), otherwise the file's own name.
-static NSString* signingIdentifier(NSString* path, NSMutableDictionary<NSString*, id>* cache) {
-  NSString* dir = path.stringByDeletingLastPathComponent;
+// The team of the apps signed here, the prefix of their application identifiers and keychain
+// access groups. Fixed, so that an app keeps its keychain items across updates.
+static const char kSideloadTeam[] = "IDROIDAPPS";
+
+// The Info.plist of the bundle directory `dir` if it has one with a CFBundleIdentifier
+// (cached per directory), else nil.
+static NSDictionary* bundleInfo(NSString* dir, NSMutableDictionary<NSString*, id>* cache) {
   id cached = cache[dir];
-  if (cached) return [cached isKindOfClass:NSString.class] ? (NSString*)cached : path.lastPathComponent;
+  if (cached) return [cached isKindOfClass:NSDictionary.class] ? (NSDictionary*)cached : nil;
   NSData* data = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"Info.plist"]];
   NSDictionary* info = data ? [NSPropertyListSerialization propertyListWithData:data
                                                                         options:NSPropertyListImmutable
                                                                          format:NULL
                                                                           error:nil] : nil;
   id bid = [info isKindOfClass:NSDictionary.class] ? info[@"CFBundleIdentifier"] : nil;
-  if ([bid isKindOfClass:NSString.class] && ((NSString*)bid).length > 0) {
-    cache[dir] = bid;
-    return (NSString*)bid;
-  }
-  cache[dir] = NSNull.null;
-  return path.lastPathComponent;
+  BOOL ok = [bid isKindOfClass:NSString.class] && ((NSString*)bid).length > 0;
+  cache[dir] = ok ? info : NSNull.null;
+  return ok ? info : nil;
+}
+
+// Ad-hoc signs the Mach-O at `path` if it is unsigned. Its signing identifier is its parent
+// bundle's CFBundleIdentifier if an Info.plist sits beside it, otherwise its own name. The
+// main executable of an app or app extension bundle also gets the team and entitlements.
+static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSString*, id>* cache) {
+  NSString* dir = path.stringByDeletingLastPathComponent;
+  NSDictionary* info = bundleInfo(dir, cache);
+  NSString* ident = info ? info[@"CFBundleIdentifier"] : path.lastPathComponent;
+  id exe = info[@"CFBundleExecutable"];
+  BOOL main = [exe isKindOfClass:NSString.class] && [exe isEqualToString:path.lastPathComponent] &&
+              ([dir.pathExtension isEqualToString:@"app"] || [dir.pathExtension isEqualToString:@"appex"]);
+  struct AdhocSignInfo sign = {ident.UTF8String, kSideloadTeam, NULL, 0, NULL, 0};
+  uint8_t *xml = NULL, *der = NULL;
+  if (main && !adhoc_app_entitlements(kSideloadTeam, ident.UTF8String, &xml, &sign.ents_xml_len, &der,
+                                      &sign.ents_der_len))
+    return ADHOC_SIGN_ERROR;
+  sign.ents_xml = xml;
+  sign.ents_der = der;
+  enum AdhocSignResult result = adhoc_sign_file_info(path.fileSystemRepresentation, &sign);
+  free(xml);
+  free(der);
+  if (main && result == ADHOC_SIGN_SIGNED)
+    NSLog(@"%@: signed with the keychain access group %s.%@", path.lastPathComponent, kSideloadTeam, ident);
+  return result;
 }
 
 static RegisterBundle const rebuildRegistration = ^BOOL(NSString* ident, NSString* path, BOOL required, NSDictionary* info) {
@@ -193,6 +222,54 @@ static RegisterBundle const rebuildRegistration = ^BOOL(NSString* ident, NSStrin
   NSLog(@"%@ LaunchServices rebuilt=%d present=%d in %.1f s", ident, rebuilt, present, -t0.timeIntervalSinceNow);
   return rebuilt && (present ? path && registeredAt(ident, path, info) : !required);
 };
+
+// A data container can outlive its app. Only a registered, clipboard-capable
+// client may receive transfers. Assistant builds before 3 only handled sharing.
+static NSString *clipboardContainer(LSApplicationWorkspace *ws, NSString *ident) {
+  if (![ws applicationIsInstalled:ident]) return nil;
+  LSApplicationProxy *proxy = [NSClassFromString(@"LSApplicationProxy") applicationProxyForIdentifier:ident];
+  NSString *path = proxy.bundleURL.path;
+  if (!path.length) return nil;
+  NSDictionary *info = installDictionary([path stringByAppendingPathComponent:@"Info.plist"]);
+  if (!registeredAt(ident, path, info)) return nil;
+  if ([ident isEqual:@"dev.idroid.install"] && [info[@"CFBundleVersion"] integerValue] < 3) return nil;
+  BOOL existed = NO;
+  NSURL *data = [[NSClassFromString(@"MCMAppDataContainer") containerWithIdentifier:ident
+      createIfNecessary:NO existed:&existed error:nil] url];
+  NSString *folder = data.lastPathComponent;
+  return folder.length && [[NSUUID alloc] initWithUUIDString:folder] ? folder : nil;
+}
+
+// Tell Android which container was actually opened, not just which apps have
+// left pipes behind. The marker carries no clipboard data.
+static void openClipboard(LSApplicationWorkspace *ws) {
+  if (![ws respondsToSelector:@selector(openApplicationWithBundleID:)]) return;
+  for (NSString *ident in @[@"dev.idroid.install", @"dev.idroid.clip"]) {
+    NSString *folder = clipboardContainer(ws, ident);
+    if (!folder.length || ![ws openApplicationWithBundleID:ident]) continue;
+    NSString *selection = [NSString stringWithFormat:@"%@\n%@", ident, folder];
+    [selection writeToFile:[kInbox stringByAppendingPathComponent:@".clipboard-client"]
+                atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    return;
+  }
+}
+
+// These bundled clients are installed by rebuilding LaunchServices. Remove the bundle
+// the same way, keeping it available for rollback until the registration is gone.
+static BOOL removeHelper(NSString *ident, NSString *appName) {
+  LSApplicationProxy *proxy = [NSClassFromString(@"LSApplicationProxy") applicationProxyForIdentifier:ident];
+  NSString *path = proxy.bundleURL.path;
+  if (![path.lastPathComponent isEqual:appName] || !realDirectory(path)) return NO;
+  NSDictionary *info = installDictionary([path stringByAppendingPathComponent:@"Info.plist"]);
+  if (![info[@"CFBundleIdentifier"] isEqual:ident]) return NO;
+  NSString *backup = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@".helper-backup"];
+  if (!absent(backup) || !moveAside(path, backup)) return NO;
+  if (!rebuildRegistration(ident, nil, NO, nil)) {
+    if (moveAside(backup, path)) rebuildRegistration(ident, path, YES, info);
+    return NO;
+  }
+  return [NSFileManager.defaultManager removeItemAtPath:backup error:nil];
+}
 
 static BOOL canRetireInstall(NSString* entry) {
   if (regularMarker([entry stringByAppendingPathComponent:@".committed"])) return YES;
@@ -237,7 +314,7 @@ static NSString* recoverInstall(NSString* entry, NSString** name, ReportInstall 
 }
 
 // Install or recover a claimed transaction. Only the daemon owns its journal and markers.
-static NSString* installEntry(NSString* entry, NSString** name, NSSet* blocked, BOOL* deferred, ReportInstall report) {
+static NSString* installEntry(NSString* entry, NSString** name, NSString** installedID, NSSet* blocked, BOOL* deferred, ReportInstall report) {
   NSFileManager* fm = NSFileManager.defaultManager;
   if (regularMarker([entry stringByAppendingPathComponent:@".committed"])) return nil;
   if (!absent([entry stringByAppendingPathComponent:@".install.plist"]))
@@ -281,17 +358,15 @@ static NSString* installEntry(NSString* entry, NSString** name, NSSet* blocked, 
   // unsigned arm64 binaries (e.g. --no-codesign builds) get an ad-hoc signature here.
   chmod(app.fileSystemRepresentation, 0755);
   NSArray<NSString*>* entries = [[fm enumeratorAtPath:app] allObjects];
-  NSMutableDictionary<NSString*, id>* idCache = [NSMutableDictionary dictionary];
-  idCache[app] = bundleID;
+  NSMutableDictionary<NSString*, id>* infoCache = [NSMutableDictionary dictionary];
+  infoCache[app] = info;
   unsigned signedCount = 0;
   NSString* signError = nil;
   for (NSString* rel in entries) {
     @autoreleasepool {
       NSString* full = [app stringByAppendingPathComponent:rel];
-      const char* cpath = full.fileSystemRepresentation;
-      chmod(cpath, 0755);
-      NSString* ident = signingIdentifier(full, idCache);
-      enum AdhocSignResult sr = adhoc_sign_file(cpath, ident.UTF8String);
+      chmod(full.fileSystemRepresentation, 0755);
+      enum AdhocSignResult sr = signBinary(full, infoCache);
       if (sr == ADHOC_SIGN_SIGNED) {
         ++signedCount;
       } else if (sr == ADHOC_SIGN_ERROR) {
@@ -310,8 +385,17 @@ static NSString* installEntry(NSString* entry, NSString** name, NSSet* blocked, 
   if (!bundle || !container(@"MCMAppDataContainer", bundleID, &err))
     return [NSString stringWithFormat:@"No container for it: %@", err.localizedDescription];
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
-  return replaceInstall(entry, bundle.path, bundleID, apps[0], [ws applicationIsInstalled:bundleID],
-                        info, rebuildRegistration, report);
+  NSString* failure = replaceInstall(entry, bundle.path, bundleID, apps[0], [ws applicationIsInstalled:bundleID],
+                                     info, rebuildRegistration, report);
+  if (!failure) {
+    *installedID = bundleID;
+    // The combined assistant replaces the old, stateless clipboard client.
+    if ([bundleID isEqual:@"dev.idroid.install"] && clipboardContainer(ws, bundleID) &&
+        [ws applicationIsInstalled:@"dev.idroid.clip"] &&
+        !removeHelper(@"dev.idroid.clip", @"Clip.app"))
+      NSLog(@"Could not retire iDroid Clip");
+  }
+  return failure;
 }
 
 // Preserve the original error across restarts, but never let a receipt skip journal recovery.
@@ -327,14 +411,15 @@ static NSString* installAndReport(NSString* entry, NSString** name, NSSet* block
     if (tracked && ![state isEqual:@"restored"] && ![state isEqual:@"failed"] && ![state isEqual:@"recovery"])
       installReceipt(entry, state, detail);
   };
-  NSString* why = installEntry(entry, name, blocked, deferred, report);
+  NSString* installedID = nil;
+  NSString* why = installEntry(entry, name, &installedID, blocked, deferred, report);
   if (!tracked || *deferred) return why;
   if (!why) stage = @"installed";
   else if ([stage isEqual:@"checking"]) stage = @"invalid";
   else if ([stage isEqual:@"moving"]) stage = @"failed";
   if (why) NSLog(@"Cannot install %@: %@", *name, why);
   // Fall back to the iOS alert when Android cannot see the failure.
-  return installReceipt(entry, stage, why) ? nil : why;
+  return installReceipt(entry, stage, why ?: installedID) ? nil : why;
 }
 
 static void processClaim(NSString* entry, NSMutableSet* blocked) {
@@ -392,6 +477,7 @@ static void scan(void) {
 
 // Only fixed actions and Settings pages are accepted.
 static void runAction(char command) {
+  if (command == 'D') { checkNetwork(); return; }
   if (command == 'C' || command == 'N') {
     // SpringBoard presents these in the current interface orientation, without touching the app.
     static dispatch_once_t once;
@@ -493,11 +579,11 @@ int main(void) {
       else {
         ssize_t n = read(fd, buf, sizeof buf);
         if (n < 0 && errno != EINTR) return 1;  // launchd starts it again
-        // An explicit request can only open our own app. Text never travels via the IPA inbox.
-        if (n > 0 && memchr(buf, 'C', n)) @autoreleasepool {
-          LSApplicationWorkspace *ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
-          if ([ws respondsToSelector:@selector(openApplicationWithBundleID:)])
-            [ws openApplicationWithBundleID:@"dev.idroid.clip"];
+        if (n > 0 && memchr(buf, 'U', n)) @autoreleasepool {
+          if (!removeHelper(@"dev.idroid.install", @"Install.app"))
+            alert(@"iDroid", @"Could not uninstall the assistant.");
+        } else if (n > 0 && memchr(buf, 'C', n)) @autoreleasepool {
+          openClipboard([NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace]);
         }
       }
     }

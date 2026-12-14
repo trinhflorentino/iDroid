@@ -2,6 +2,7 @@
 
 #include "path.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
@@ -26,6 +27,9 @@ char g_root[kMax];
 char g_shm[kMax + 32];
 size_t g_root_len;
 char g_cwd[kMax] = "/";
+// A thread's own working directory (__pthread_chdir, __pthread_fchdir), or empty: the
+// process's. Relative paths the thread names are taken from it while it has one.
+thread_local std::string t_cwd;
 
 // Appends component c (length n) to the guest path buffer p (length *len).
 bool append(char* p, size_t* len, const char* c, size_t n) {
@@ -51,6 +55,86 @@ bool to_host(const char* guest, char* host) {
   return true;
 }
 
+constexpr size_t kSysCacheSlots = 1024;
+struct alignas(64) SysCacheSlot {
+  std::atomic_flag busy{};
+  bool valid{false};
+  uint8_t kind{0};  // 1 = dir, 2 = symlink
+  uint16_t klen{0};
+  uint16_t tlen{0};
+  uint64_t hash{0};
+  char key[256];
+  char target[256];
+};
+SysCacheSlot g_sys_cache[kSysCacheSlots];
+
+uint64_t fnv1a(const char* s, size_t n) {
+  uint64_t h = 14695981039346656037ull;
+  for (size_t i = 0; i < n; ++i) {
+    h ^= static_cast<uint8_t>(s[i]);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+bool has_prefix(const char* s, size_t len, const char* p, size_t plen) {
+  return len >= plen && memcmp(s, p, plen) == 0 && (len == plen || s[plen] == '/');
+}
+
+bool is_cacheable_system_prefix(const char* guest, size_t len) {
+  if (len < 4 || len >= 256 || guest[0] != '/') return false;
+  if (has_prefix(guest, len, "/System", 7)) {
+    if (has_prefix(guest, len, "/System/Volumes/Data", 20)) return false;
+    if (has_prefix(guest, len, "/System/Library/Caches", 22)) return false;
+    return true;
+  }
+  if (has_prefix(guest, len, "/usr", 4)) {
+    if (has_prefix(guest, len, "/usr/local", 10)) return false;
+    return true;
+  }
+  return has_prefix(guest, len, "/bin", 4) || has_prefix(guest, len, "/sbin", 5);
+}
+
+bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint8_t* kind_out,
+                      char* target_out, size_t* tlen_out) {
+  SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
+  if (slot.busy.test_and_set(std::memory_order_acquire)) return false;
+  bool hit = false;
+  if (slot.valid && slot.hash == h && slot.klen == klen && memcmp(slot.key, key, klen) == 0) {
+    if (slot.kind == 1) {
+      *kind_out = 1;
+      hit = true;
+    } else if (slot.kind == 2 && slot.tlen < 256) {
+      *kind_out = 2;
+      if (tlen_out) *tlen_out = slot.tlen;
+      memcpy(target_out, slot.target, slot.tlen + 1);
+      hit = true;
+    }
+  }
+  slot.busy.clear(std::memory_order_release);
+  return hit;
+}
+
+void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint8_t kind,
+                      const char* target, size_t tlen) {
+  if (klen >= 256 || (kind == 2 && tlen >= 256)) return;
+  SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
+  if (slot.busy.test_and_set(std::memory_order_acquire)) return;
+  slot.valid = false;
+  slot.hash = h;
+  slot.klen = static_cast<uint16_t>(klen);
+  slot.kind = kind;
+  memcpy(slot.key, key, klen + 1);
+  if (kind == 2) {
+    slot.tlen = static_cast<uint16_t>(tlen);
+    memcpy(slot.target, target, tlen + 1);
+  } else {
+    slot.tlen = 0;
+  }
+  slot.valid = true;
+  slot.busy.clear(std::memory_order_release);
+}
+
 }  // namespace
 
 void set_root(const char* r_in) {
@@ -62,6 +146,7 @@ void set_root(const char* r_in) {
   memcpy(g_root, r, g_root_len);
   g_root[g_root_len] = 0;
   if (!g_shm[0]) snprintf(g_shm, sizeof g_shm, "%s/../.ikernel-shm", g_root);
+  for (SysCacheSlot& slot : g_sys_cache) slot.valid = false;
 }
 
 const char* root() { return g_root; }
@@ -73,31 +158,55 @@ void set_shm_parent(const char* dir) {
 }
 
 const char* shm_dir() { return g_shm; }
-const char* cwd() { return g_cwd; }
+const char* cwd() { return t_cwd.empty() ? g_cwd : t_cwd.c_str(); }
 
-int chdir(const char* guest) {
+int chdir(const char* guest, bool thread) {
   char host[kMax], resolved[kMax];
   if (int e = resolve(guest, true, host, resolved)) return e;
   struct stat st;
   if (stat(host, &st) != 0) return darwin::err(errno);
   if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
-  strcpy(g_cwd, resolved);
+  if (thread) t_cwd = resolved;
+  else strcpy(g_cwd, resolved);
   return 0;
 }
 
-int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
-            const char* base) {
+void thread_cwd_clear() { t_cwd.clear(); }
+
+void fork_child() {
+  // XNU's fdcopy: a child forked by a thread with a directory of its own starts there.
+  if (t_cwd.empty()) return;
+  strcpy(g_cwd, t_cwd.c_str());
+  t_cwd.clear();
+}
+
+static int resolve_impl(const char* guest, bool follow_last, char* host_out, char* guest_out,
+                        const char* base, bool no_link_anywhere,
+                        struct stat* st_out, bool* have_st) {
+  if (have_st) *have_st = false;
   // pending: the rest of the path still to walk; out: the resolved guest prefix.
   char pending[kMax], out[kMax], link[kMax], tmp[kMax];
   size_t plen = strlen(guest);
   if (plen >= kMax) return darwin::ENAMETOOLONG_;
   if (plen == 0) return darwin::ENOENT_;
   memcpy(pending, guest, plen + 1);
+  // "/.nofollow/" (XNU vfs_lookup.c lookup_check_for_resolve_prefix) strips the prefix
+  // and sets CN_NOFOLLOW_ANY: any symlink encountered during traversal fails with ELOOP
+  // (including the final component when follow_last is true), while calls that do not
+  // follow the final component (lstat, unlink, rename, open(O_SYMLINK), ...) still
+  // address a final symlink itself. Bare "/.nofollow/" resolves to "/".
+  static constexpr char kNoFollow[] = "/.nofollow/";
+  bool prefixed = false;
+  if (plen >= sizeof kNoFollow - 1 && !memcmp(pending, kNoFollow, sizeof kNoFollow - 1)) {
+    memmove(pending + 1, pending + sizeof kNoFollow - 1, plen - (sizeof kNoFollow - 1) + 1);
+    pending[0] = '/';
+    prefixed = true;
+  }
   size_t olen;
   if (guest[0] == '/') {
     out[0] = '/'; out[1] = 0; olen = 1;
   } else {
-    const char* b = base ? base : g_cwd;
+    const char* b = base ? base : cwd();
     olen = strlen(b);
     memcpy(out, b, olen + 1);
   }
@@ -127,13 +236,47 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     if (!append(out, &olen, pending + pos, n)) return darwin::ENAMETOOLONG_;
     pos = end;
     if (last && !follow_last) break;
+    // A lookup that may pass through no link is left to the walk below, which answers it.
+    const bool cacheable = !prefixed && !no_link_anywhere && darwin::is_macos_sealed_guest_path(out) &&
+                           is_cacheable_system_prefix(out, olen);
+    uint64_t ch = 0;
+    ssize_t ln = 0;
+    if (cacheable) {
+      ch = fnv1a(out, olen);
+      uint8_t ckind = 0;
+      size_t clen = 0;
+      if (sys_cache_lookup(out, olen, ch, &ckind, link, &clen)) {
+        if (ckind == 1 && !last) continue;
+        if (ckind == 2) {
+          ln = static_cast<ssize_t>(clen);
+          goto follow_link;
+        }
+      }
+    }
     if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
     struct stat st;
-    if (lstat(tmp, &st) != 0 || !S_ISLNK(st.st_mode)) continue;
-    if (++links > 32) return darwin::ELOOP_;
-    ssize_t ln = readlink(tmp, link, sizeof link - 1);
+    if (lstat(tmp, &st) != 0) continue;
+    if (!S_ISLNK(st.st_mode)) {
+      if (cacheable && !last && S_ISDIR(st.st_mode)) sys_cache_insert(out, olen, ch, 1, nullptr, 0);
+      if (last && follow_last && st_out && have_st) {
+        *st_out = st;
+        *have_st = true;
+      }
+      continue;
+    }
+    // A lookup that may not pass through a link at all stops at the first one it meets in
+    // the middle of the path, the way XNU's namei answers FSOPT_NOFOLLOW_ANY. A path
+    // under "/.nofollow/" (that prefix taken off above) passes through none: that is
+    // XNU's own rule (vfs_lookup.c), and the one main's resolver keeps as well.
+    if (prefixed || no_link_anywhere || ++links > 32) return darwin::ELOOP_;
+    ln = readlink(tmp, link, sizeof link - 1);
     if (ln <= 0) continue;
     link[ln] = 0;
+    if (cacheable) sys_cache_insert(out, olen, ch, 2, link, static_cast<size_t>(ln));
+    goto do_rewrite;
+  follow_link:
+    if (prefixed || no_link_anywhere || ++links > 32) return darwin::ELOOP_;
+  do_rewrite:
     // New pending = link target + rest of the old pending.
     size_t rest = strlen(pending + pos);
     if (static_cast<size_t>(ln) + rest + 1 >= kMax) return darwin::ENAMETOOLONG_;
@@ -146,6 +289,7 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
   if (guest_out) memcpy(guest_out, out, olen + 1);
   // Device nodes are the host's (null, zero, random, urandom, tty, ...).
   if (strncmp(out, "/dev/", 5) == 0 && olen < kMax) {
+    if (have_st) *have_st = false;
     memcpy(host_out, out, olen + 1);
     return 0;
   }
@@ -154,10 +298,26 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
   return 0;
 }
 
+int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
+            const char* base, bool no_link_anywhere) {
+  return resolve_impl(guest, follow_last, host_out, guest_out, base, no_link_anywhere,
+                      nullptr, nullptr);
+}
+
+int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
+                 bool* have_st, const char* base) {
+  return resolve_impl(guest, follow_last, host_out, nullptr, base, false, st_out, have_st);
+}
+
 namespace {
 
+const char* webkit_cache_dir(const char* guest) {
+  if (const char* c = strstr(guest, "/NetworkCache/")) return c;
+  return strstr(guest, "/WebKitCache/");
+}
+
 bool network_cache_link(const char* src, const char* dst) {
-  const char* cache = strstr(src, "/NetworkCache/");
+  const char* cache = webkit_cache_dir(src + g_root_len);
   const char* blobs = cache ? strstr(cache, "/Blobs/") : nullptr;
   if (!blobs || strncmp(src, dst, blobs - src)) return false;
   std::string_view record(dst + (blobs - src));
@@ -203,7 +363,8 @@ int publish_blob(int fd, const char* src, const char* dst) {
 
 int link_fallback(const char* src, const char* dst, int error) {
   if (error != EACCES && error != EPERM) return error;
-  if (strncmp(src, g_root, g_root_len) || !network_cache_link(src, dst)) return error;
+  if (strncmp(src, g_root, g_root_len) || src[g_root_len] != '/' || !network_cache_link(src, dst))
+    return error;
   struct stat st;
   if (!lstat(dst, &st)) return EEXIST;
   int fd = open(src, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
@@ -214,8 +375,9 @@ int link_fallback(const char* src, const char* dst, int error) {
 }
 
 int unlink_file(const char* name) {
-  if (!strstr(name, "/NetworkCache/") || strncmp(name, g_root, g_root_len) ||
-      (!strstr(name, "/Blobs/") && !std::string_view(name).ends_with("-blob")))
+  if (strncmp(name, g_root, g_root_len) || name[g_root_len] != '/' ||
+      !webkit_cache_dir(name + g_root_len) ||
+      (!strstr(name + g_root_len, "/Blobs/") && !std::string_view(name).ends_with("-blob")))
     return unlink(name);
   char body[kMax];
   if (resolve(name + g_root_len, true, body) || !strcmp(body, name)) return unlink(name);

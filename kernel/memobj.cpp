@@ -3,6 +3,7 @@
 #include "memobj.h"
 
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -12,15 +13,21 @@
 
 #include <algorithm>
 #include <atomic>
+#include <vector>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
+#include "entry_maps.h"
 #include "ipc.h"
+#include "isa_compat.h"
 #include "log.h"
+#include "maps_reader.h"
 #include "path.h"
 #include "proc.h"
+#include "region_notes.h"
 #include "shm.h"
 #include "signals.h"
 #include "vm.h"
@@ -37,7 +44,10 @@ struct Entry {
   bool immutable;  // true => CoW snapshot (VM_COPY / vm_copy); clients always map MAP_PRIVATE
   int32_t owner;   // host pid of the process that made it
   int32_t ports;   // kernel-object ports naming it (and 1 while it is being made)
+  int32_t backing; // > 0: sub-range view into g->entries[backing] (+1 in backing.ports); 0: owns mem-<i>
+  uint64_t base;   // byte offset into backing's file (0 when backing == 0)
   uint64_t size;
+  Ledger ledger;   // what mach_memory_entry_ownership may give away (memobj.h)
 };
 
 constexpr int kEntries = 4096;
@@ -86,6 +96,8 @@ struct LocalMap {
   bool immutable;     // true => entry_id is an immutable CoW snapshot
 };
 
+RegionNotes g_regions;
+
 constexpr int kLocalMaps = 512;
 LocalMap g_local[kLocalMaps];
 int g_local_used = 0;
@@ -98,16 +110,17 @@ struct LocalGuard {
   ~LocalGuard() { g_local_lock.clear(std::memory_order_release); }
 };
 
-// Per-process record of recently realized remote mappings. Allows a peer thread whose first-access
+// Recently realized remote mappings and CoW ranges made writable. Allows a peer thread whose first-access
 // SIGSEGV arrived before realization completed to retry once even after the pending slot is freed,
 // while still letting genuine protection faults report SIGSEGV on the immediate second fault.
-struct CompletedRemote {
+struct CompletedMapping {
   uint64_t lo, hi;
   uint64_t gen;  // 0 = empty
+  int access;    // PROT_READ for a remote realization, PROT_WRITE for a CoW writer
 };
 
-constexpr int kCompletedRemote = 64;
-CompletedRemote g_completed[kCompletedRemote];
+constexpr int kCompletedMapping = 64;
+CompletedMapping g_completed[kCompletedMapping];
 uint32_t g_completed_next = 0;
 uint64_t g_completed_gen = 0;
 std::atomic_flag g_completed_lock = ATOMIC_FLAG_INIT;
@@ -118,20 +131,20 @@ struct CompletedGuard {
   ~CompletedGuard() { g_completed_lock.clear(std::memory_order_release); }
 };
 
-void record_completed_remote(uint64_t lo, uint64_t hi) {
+void record_completed_mapping(uint64_t lo, uint64_t hi, int access) {
   CompletedGuard cg;
   uint64_t gen = ++g_completed_gen;
-  CompletedRemote& slot = g_completed[g_completed_next++ % kCompletedRemote];
+  CompletedMapping& slot = g_completed[g_completed_next++ % kCompletedMapping];
   if (slot.gen == 0) g_completed_count.fetch_add(1, std::memory_order_relaxed);
-  slot = {lo, hi, gen};
+  slot = {lo, hi, gen, access};
 }
 
-void invalidate_completed_remote(uint64_t u0, uint64_t u1) {
+void invalidate_completed_mapping(uint64_t u0, uint64_t u1, int prot = PROT_NONE) {
   if (g_completed_count.load(std::memory_order_relaxed) == 0) return;
   CompletedGuard cg;
-  for (int i = 0; i < kCompletedRemote; ++i) {
-    CompletedRemote& s = g_completed[i];
-    if (s.gen == 0 || s.hi <= u0 || s.lo >= u1) continue;
+  for (int i = 0; i < kCompletedMapping; ++i) {
+    CompletedMapping& s = g_completed[i];
+    if (s.gen == 0 || (s.access & prot) || s.hi <= u0 || s.lo >= u1) continue;
     if (u0 <= s.lo && u1 >= s.hi) {
       s = {};
       g_completed_count.fetch_sub(1, std::memory_order_relaxed);
@@ -143,23 +156,23 @@ void invalidate_completed_remote(uint64_t u0, uint64_t u1) {
       uint64_t right_hi = s.hi;
       uint64_t gen = s.gen;
       s.hi = u0;
-      int idx = static_cast<int>(g_completed_next++ % kCompletedRemote);
-      if (idx == i) idx = static_cast<int>(g_completed_next++ % kCompletedRemote);
-      CompletedRemote& right = g_completed[idx];
+      int idx = static_cast<int>(g_completed_next++ % kCompletedMapping);
+      if (idx == i) idx = static_cast<int>(g_completed_next++ % kCompletedMapping);
+      CompletedMapping& right = g_completed[idx];
       if (right.gen == 0) g_completed_count.fetch_add(1, std::memory_order_relaxed);
-      right = {u1, right_hi, gen};
+      right = {u1, right_hi, gen, s.access};
     }
   }
 }
 
-bool retry_completed_remote(uint64_t fault_addr) {
+bool retry_completed_mapping(uint64_t fault_addr, int access) {
   if (g_completed_count.load(std::memory_order_relaxed) == 0) return false;
   uint64_t best_gen = 0;
   {
     CompletedGuard cg;
-    for (int i = 0; i < kCompletedRemote; ++i) {
-      const CompletedRemote& s = g_completed[i];
-      if (s.gen > best_gen && fault_addr >= s.lo && fault_addr < s.hi) best_gen = s.gen;
+    for (int i = 0; i < kCompletedMapping; ++i) {
+      const CompletedMapping& s = g_completed[i];
+      if (s.access == access && s.gen > best_gen && fault_addr >= s.lo && fault_addr < s.hi) best_gen = s.gen;
     }
   }
   if (best_gen == 0) return false;
@@ -216,6 +229,7 @@ bool insert_slot_locked(const LocalMap& m) {
 // allocate a slot for the surviving right tail, unprotects that tail so no writable page
 // is ever left write-protected without a LocalMap entry.
 void remove_overlap_locked(uint64_t lo, uint64_t hi) {
+  g_regions.forget(lo, hi);  // (what comes there instead is mapped over it directly)
   if (hi <= lo || g_local_used == 0) return;
   for (int i = g_local_used - 1; i >= 0; --i) {
     if (i >= g_local_used) continue;
@@ -236,6 +250,7 @@ void remove_overlap_locked(uint64_t lo, uint64_t hi) {
       m.hi = lo;
       if (!insert_slot_locked(right) && right.cow_ro && (right.orig_prot & PROT_WRITE)) {
         mprotect(reinterpret_cast<void*>(right.lo), right.hi - right.lo, right.orig_prot);
+        bump_maps_gen();
       }
     }
   }
@@ -264,20 +279,28 @@ int fd_for(int i, bool rdonly = false) {
     e = g->entries[i];
   }
   if (!e.used) return -1;
+  int file_id = e.backing > 0 ? e.backing : i;
   char p[path::kMax + 64];
-  file_of(i, p, sizeof p);
+  file_of(file_id, p, sizeof p);
   int fd = open(p, (rdonly ? O_RDONLY : O_RDWR) | O_CLOEXEC);
-  if (fd < 0) logf("ikernel: memory entry %d: open %s: %s", i, p, strerror(errno));
+  if (fd < 0) logf("ikernel: memory entry %d: open %s: %s", file_id, p, strerror(errno));
   return fd;
 }
 
 // Frees entry i: its file goes; pages still mapped somewhere stay with those mappings.
 // Lock held.
 void free_entry(int i) {
-  char p[path::kMax + 64];
-  file_of(i, p, sizeof p);
-  unlink(p);
+  int32_t b = g->entries[i].backing;
+  if (b > 0 && b < kEntries) {
+    __atomic_sub_fetch(&g->entries[b].ports, 1, __ATOMIC_ACQ_REL);
+  } else {
+    char p[path::kMax + 64];
+    file_of(i, p, sizeof p);
+    unlink(p);
+  }
   g->entries[i].used = false;
+  g->entries[i].backing = 0;
+  g->entries[i].base = 0;
   g->used--;
 }
 
@@ -287,8 +310,6 @@ void collect() {
   memset(mapped, 0, sizeof mapped);
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
-  static thread_local char chunk[64 << 10];
-  static thread_local char line[1024];
   bool complete = true;
   for (int k = 0; k < n && complete; ++k) {
     char p[64];
@@ -299,38 +320,25 @@ void collect() {
       if (errno != ENOENT && errno != ESRCH) complete = false;
       continue;
     }
-    size_t ll = 0;
-    ssize_t got;
-    while ((got = read(fd, chunk, sizeof chunk)) > 0) {
-      for (ssize_t j = 0; j < got; ++j) {
-        if (chunk[j] != '\n') {
-          if (ll < sizeof line - 1) line[ll++] = chunk[j];
-          continue;
-        }
-        line[ll] = 0;
-        ll = 0;
-        if (const char* m = strstr(line, "/.ikernel-shm/mem-")) {
-          int id = atoi(m + strlen("/.ikernel-shm/mem-"));
-          if (id > 0 && id < kEntries) mapped[id] = true;
-        }
-      }
-    }
-    if (ll > 0) {
-      line[ll] = 0;
-      if (const char* m = strstr(line, "/.ikernel-shm/mem-")) {
-        int id = atoi(m + strlen("/.ikernel-shm/mem-"));
-        if (id > 0 && id < kEntries) mapped[id] = true;
-      }
-    }
+    complete = mark_mapped_entries(mapped, [fd](char* buf, size_t n) { return read(fd, buf, n); });
     close(fd);
   }
   int freed = 0;
-  if (complete)
+  if (complete) {
+    // Free unreferenced sub-range views first so their backing refs drop in the same pass.
     for (int i = 1; i < kEntries; ++i)
-      if (g->entries[i].used && __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0 && !mapped[i]) {
+      if (g->entries[i].used && g->entries[i].backing > 0 &&
+          __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0) {
         free_entry(i);
         ++freed;
       }
+    for (int i = 1; i < kEntries; ++i)
+      if (g->entries[i].used && g->entries[i].backing == 0 &&
+          __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0 && !mapped[i]) {
+        free_entry(i);
+        ++freed;
+      }
+  }
   // Next time when as many again have been made (a scan reads every process's maps).
   g->collect_at = g->used * 2 < 1024 ? 1024 : g->used * 2;
   if (g->collect_at > kEntries - 64) g->collect_at = kEntries - 64;
@@ -369,20 +377,78 @@ void reclaim_dead_remote() {
   }
 }
 
+// Private/immutable fallback when Android SELinux denies PROT_EXEC on an app_data_file
+// backing file (/.ikernel-shm/mem-*). Restricted strictly to private (copy or immutable)
+// mappings so mutable shared mappings never silently lose alias coherence.
+bool map_private_exec_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offset, int prot) {
+  void* staging = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (staging == MAP_FAILED) return false;
+  for (uint64_t done = 0; done < len;) {
+    ssize_t got = pread(fd, static_cast<uint8_t*>(staging) + done, len - done,
+                        static_cast<off_t>(offset + done));
+    if (got == 0) break;
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      munmap(staging, len);
+      return false;
+    }
+    done += static_cast<uint64_t>(got);
+  }
+  __builtin___clear_cache(static_cast<char*>(staging), static_cast<char*>(staging) + len);
+  if (mprotect(staging, len, prot) != 0) {
+    munmap(staging, len);
+    return false;
+  }
+  void* moved = mremap(staging, len, len, MREMAP_MAYMOVE | MREMAP_FIXED,
+                       reinterpret_cast<void*>(addr));
+  if (moved == MAP_FAILED) {
+    munmap(staging, len);
+    return false;
+  }
+  {
+    LocalGuard lg;
+    remove_overlap_locked(addr, addr + len);
+  }
+  bump_maps_gen();
+  __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+  return true;
+}
+
 bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offset, int prot,
-                        bool use_private) {
+                        bool copy, bool imm) {
+  const bool use_private = copy || imm;
   char p[path::kMax + 64];
   file_of(eid, p, sizeof p);
   int fd = open(p, use_private ? (O_RDONLY | O_CLOEXEC) : (O_RDWR | O_CLOEXEC));
   if (fd < 0 && !use_private) fd = open(p, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
+  if (copy && !imm && (prot & PROT_EXEC)) {
+    bool ok = map_private_exec_from_fd(fd, addr, len, offset, prot);
+    close(fd);
+    if (!ok) return false;
+    vm::mark(addr, len, true);
+    return true;
+  }
   void* r = mmap(reinterpret_cast<void*>(addr), len, prot,
                  (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd,
                  static_cast<off_t>(offset));
+  if (r != MAP_FAILED) {
+    close(fd);
+    if (prot & PROT_EXEC)
+      __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+    vm::mark(addr, len, true);
+    bump_maps_gen();
+    return true;
+  }
+  if (use_private && (prot & PROT_EXEC) && errno == EACCES) {
+    bool ok = map_private_exec_from_fd(fd, addr, len, offset, prot);
+    close(fd);
+    if (!ok) return false;
+    vm::mark(addr, len, true);
+    return true;
+  }
   close(fd);
-  if (r == MAP_FAILED) return false;
-  vm::mark(addr, len, true);
-  return true;
+  return false;
 }
 
 // Publishes a new pending slot for the right surviving half of a split remote mapping, retaining
@@ -416,7 +482,7 @@ bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t a
   return false;
 }
 
-int new_backing(uint64_t len, int* index, bool immutable) {
+int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger::kNone) {
   if (g->collect_at && g->used >= g->collect_at) reclaim_dead_remote();
   int idx;
   {
@@ -427,7 +493,7 @@ int new_backing(uint64_t len, int* index, bool immutable) {
     for (int pass = 0; pass < 2 && idx < 0; ++pass) {
       for (int i = 1; i < kEntries; ++i)
         if (!g->entries[i].used) {
-          g->entries[i] = {true, immutable, static_cast<int32_t>(getpid()), 1, len};
+          g->entries[i] = {true, immutable, static_cast<int32_t>(getpid()), 1, 0, 0, len, ledger};
           idx = i;
           break;
         }
@@ -810,6 +876,7 @@ int copy_bytes(uint64_t src, uint64_t size, uint64_t dst, bool dst_checked) {
 // write while snapshotting flips the guard off (via on_write_fault). Returns true if the
 // guard was installed and the range is now read-only.
 bool begin_cow_guard(uint64_t addr, uint64_t len, int orig_prot) {
+  if (orig_prot & PROT_EXEC) return false;
   LocalGuard lg;
   remove_overlap_locked(addr, addr + len);
   LocalMap m{addr, addr + len, 0, 0, orig_prot, true, false, true};
@@ -820,6 +887,7 @@ bool begin_cow_guard(uint64_t addr, uint64_t len, int orig_prot) {
       return false;
     }
   }
+  bump_maps_gen();
   return true;
 }
 
@@ -840,11 +908,13 @@ void commit_cow_guard(uint64_t addr, uint64_t len, int idx, int fd, int orig_pro
   if (r == MAP_FAILED) {
     erase_slot_locked(slot);
     if (orig_prot & PROT_WRITE) mprotect(reinterpret_cast<void*>(addr), len, orig_prot);
+    bump_maps_gen();
     return;
   }
   g_local[slot].entry_id = idx;
   g_local[slot].file_off = 0;
   g_local[slot].immutable = true;
+  bump_maps_gen();
 }
 
 void abort_cow_guard(uint64_t addr, uint64_t len) {
@@ -854,23 +924,176 @@ void abort_cow_guard(uint64_t addr, uint64_t len) {
       int orig = g_local[i].orig_prot;
       erase_slot_locked(i);
       if (orig & PROT_WRITE) mprotect(reinterpret_cast<void*>(addr), len, orig);
+      bump_maps_gen();
       return;
     }
   }
 }
 
-// Fallback /proc/self/maps check for a shared mem-* mapping (only needed if LocalMap
-// missed, e.g. after eviction on an unusually huge process).
-int entry_backing_maps(uint64_t addr) {
-  MapInfo mi;
-  if (!map_info(addr, &mi)) return -1;
-  const char* m = strstr(mi.path, "/.ikernel-shm/mem-");
-  return m && !strstr(m, "(deleted)") ? atoi(m + strlen("/.ikernel-shm/mem-")) : -1;
+// Allocates a sub-range view (or retains the root entry directly when whole-object)
+// sharing the same backing file. imm_filter: -1 = any, 0 = mutable only, 1 = immutable only.
+int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
+  if (g->collect_at && g->used >= g->collect_at) reclaim_dead_remote();
+  shm::Hold h(g->lock);
+  if (backing_id <= 0 || backing_id >= kEntries || !g->entries[backing_id].used) return -1;
+  const Entry& src = g->entries[backing_id];
+  if (len == 0 || base_off > src.size || len > src.size - base_off) return -1;
+  if (src.base > UINT64_MAX - base_off) return -1;
+  int root_id = src.backing > 0 ? src.backing : backing_id;
+  uint64_t root_off = src.base + base_off;
+  if (root_id <= 0 || root_id >= kEntries || !g->entries[root_id].used) return -1;
+  const Entry& root = g->entries[root_id];
+  if (root_off > root.size || len > root.size - root_off) return -1;
+  if (imm_filter == 0 && root.immutable) return -1;
+  if (imm_filter == 1 && !root.immutable) return -1;
+  if (root_off == 0 && len == root.size) {
+    __atomic_add_fetch(&g->entries[root_id].ports, 1, __ATOMIC_ACQ_REL);
+    return root_id;
+  }
+  // Pin root_id before collect() may run so it cannot be reclaimed underneath us.
+  __atomic_add_fetch(&g->entries[root_id].ports, 1, __ATOMIC_ACQ_REL);
+  if (g->collect_at == 0) g->collect_at = 1024;
+  if (g->used >= g->collect_at) collect();
+  int idx = -1;
+  for (int pass = 0; pass < 2 && idx < 0; ++pass) {
+    for (int i = 1; i < kEntries; ++i)
+      if (!g->entries[i].used) {
+        g->entries[i] = {true, root.immutable, static_cast<int32_t>(getpid()), 1, root_id, root_off, len,
+                         root.ledger};
+        idx = i;
+        break;
+      }
+    if (idx < 0 && pass == 0) collect();
+  }
+  if (idx < 0) {
+    __atomic_sub_fetch(&g->entries[root_id].ports, 1, __ATOMIC_ACQ_REL);
+    logf("ikernel: out of memory entries");
+    return -1;
+  }
+  g->used++;
+  return idx;
+}
+
+// Fallback /proc/self/maps check for a shared mem-* mapping (e.g. after mach_vm_remap /
+// share_at, remote map realization, or LocalMap eviction).
+int entry_backing_maps(uint64_t addr, uint64_t len, uint64_t* file_off_out) {
+  const uint64_t end = addr + len;
+  uint64_t cursor = addr;
+  uint64_t base_off = 0;
+  int entry_id = -1;
+  bool ok = true;
+  visit_maps(addr, [&](uint64_t lo, uint64_t hi, uint64_t off, int, bool shared, const char* p) {
+    if (lo > cursor || !shared) {
+      ok = false;
+      return false;
+    }
+    if (hi <= cursor) return true;
+    const char* m = strstr(p, "/.ikernel-shm/mem-");
+    if (!m || strstr(m, "(deleted)")) {
+      ok = false;
+      return false;
+    }
+    const int id = atoi(m + strlen("/.ikernel-shm/mem-"));
+    const uint64_t slice_off = off + (cursor - lo);
+    if (id <= 0) {
+      ok = false;
+      return false;
+    }
+    if (entry_id < 0) {
+      entry_id = id;
+      base_off = slice_off;
+    } else if (id != entry_id || slice_off != base_off + (cursor - addr)) {
+      ok = false;
+      return false;
+    }
+    cursor = std::min(hi, end);
+    return cursor < end;
+  });
+  if (!ok || cursor < end || entry_id <= 0) return -1;
+  if (file_off_out) *file_off_out = base_off;
+  return entry_id;
 }
 
 }  // namespace
 
 void init() { ensure_table(); }
+
+namespace {
+
+// The first mapping of the guest's that ends above `at`, from the host's map (the PROT_NONE
+// reservation counts as unmapped). Cached per thread and invalidated via g_maps_gen whenever
+// guest mappings change so full mach_vm_region walks run in O(N log N) instead of O(N^2).
+bool host_region(uint64_t at, Region* out) {
+  struct MapsSnap {
+    uint64_t gen = 0;
+    uint64_t ghi = 0;
+    pid_t pid = 0;
+    std::vector<Region> regs;
+  };
+  thread_local MapsSnap snap;
+
+  const uint64_t glo = vm::kGuestLo;
+  const uint64_t ghi = vm::guest_hi();
+  const uint64_t gen = g_maps_gen.load(std::memory_order_acquire);
+  const pid_t pid = getpid();
+
+  if (snap.gen != gen || snap.pid != pid || snap.ghi != ghi) {
+    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    snap.regs.clear();
+    MapsReader reader(0, glo, ghi);
+    bool done = false;
+    bool read_err = false;
+    while (!done) {
+      const ssize_t got = read(fd, g_maps_chunk, sizeof g_maps_chunk);
+      if (got < 0) {
+        if (errno == EINTR) continue;
+        read_err = true;
+        break;
+      }
+      if (got == 0) break;
+      done = reader.take_all(g_maps_chunk, static_cast<size_t>(got),
+                             [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared) {
+                               snap.regs.push_back({lo, hi, off, prot, shared});
+                             });
+    }
+    close(fd);
+    if (read_err) {
+      snap.gen = 0;
+      snap.regs.clear();
+      return false;
+    }
+    snap.gen = gen;
+    snap.ghi = ghi;
+    snap.pid = pid;
+  }
+
+  auto it = std::upper_bound(snap.regs.begin(), snap.regs.end(), at,
+                             [](uint64_t addr, const Region& r) { return addr < r.hi; });
+  if (it == snap.regs.end()) return false;
+  *out = {it->lo, it->hi, it->offset, logical_prot(it->lo, it->prot), it->shared};
+  return true;
+}
+
+bool noted_region(uint64_t at, Region* out) {
+  Region r{};
+  if (!g_regions.find(at, &r.lo, &r.hi)) return false;
+  r.prot = PROT_READ | PROT_WRITE;
+  *out = r;
+  return true;
+}
+
+}  // namespace
+
+bool region(uint64_t at, Region* out) {
+  if (noted_region(at, out)) return true;
+  if (!host_region(at, out)) return false;
+  // The host may have joined a noted block with its neighbours: the rest of that mapping is a region
+  // of its own, or the blocks would be met twice by who goes from region to region.
+  if (out->lo > at && noted_region(out->lo, out)) return true;
+  g_regions.clip(out->lo > at ? out->lo : at, &out->lo, &out->hi);
+  return true;
+}
 
 // Called with the IPC lock held: takes no lock of its own (an entry a port names is not
 // freed under it, so the count is all that changes).
@@ -880,7 +1103,9 @@ void port_gone(uint64_t index) {
 }
 
 bool on_write_fault(uint64_t addr) {
-  if (g_cow_count.load(std::memory_order_relaxed) == 0) return false;
+  // Several threads can have taken the same protection fault before any
+  // handler runs. Check for a completed change under the same lock as the
+  // first writer, even when it removed the very last CoW guard.
   LocalGuard lg;
   for (int i = 0; i < g_local_used; ++i) {
     LocalMap& m = g_local[i];
@@ -888,12 +1113,24 @@ bool on_write_fault(uint64_t addr) {
       if (!(m.orig_prot & PROT_WRITE)) return false;
       uint64_t lo = m.lo, hi = m.hi;
       int prot = m.orig_prot;
+      if (mprotect(reinterpret_cast<void*>(lo), hi - lo, prot) != 0) return false;
+      record_completed_mapping(lo, hi, PROT_WRITE);
       erase_slot_locked(i);
-      mprotect(reinterpret_cast<void*>(lo), hi - lo, prot);
+      bump_maps_gen();
       return true;
     }
   }
-  return false;
+  return retry_completed_mapping(addr, PROT_WRITE);
+}
+
+bool handle_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr) {
+  if (sig != SIGSEGV) return false;
+  // Android 4.19 kernels with CONFIG_SPECULATIVE_PAGE_FAULT report multi-threaded write
+  // permission faults as SEGV_MAPERR instead of SEGV_ACCERR. A delayed fault on a
+  // recently restored mapping can retry once. Unmap invalidates that record.
+  if (si_code != SEGV_ACCERR && si_code != SEGV_MAPERR) return false;
+  if (pc == addr) return false;
+  return on_write_fault(addr);
 }
 
 bool prepare_write(uint64_t addr, uint64_t len) {
@@ -907,16 +1144,24 @@ bool prepare_write(uint64_t addr, uint64_t len) {
     if (m.cow_ro && (m.orig_prot & PROT_WRITE) && m.lo < hi && m.hi > addr) {
       uint64_t mlo = m.lo, mhi = m.hi;
       int prot = m.orig_prot;
+      if (mprotect(reinterpret_cast<void*>(mlo), mhi - mlo, prot) != 0) continue;
+      record_completed_mapping(mlo, mhi, PROT_WRITE);
       erase_slot_locked(i);
-      mprotect(reinterpret_cast<void*>(mlo), mhi - mlo, prot);
       changed = true;
     }
   }
+  if (changed) bump_maps_gen();
   return changed;
 }
 
+void note_region(uint64_t addr, uint64_t len) { g_regions.add(addr, addr + vm::round_up(len)); }
+void forget_region(uint64_t addr, uint64_t len) { g_regions.forget(addr, addr + len); }
+
 void on_unmap(uint64_t addr, uint64_t len) {
   if (!len) return;
+  bump_maps_gen();
+  g_regions.forget(addr, addr + len);
+  isa_compat::forget(addr, len);
   uint64_t u0 = addr, u1 = addr + len;
   if (g && u0 < kRemoteHi && u1 > kRemoteLo) {
     int self_task = ipc::current_task();
@@ -976,15 +1221,15 @@ void on_unmap(uint64_t addr, uint64_t len) {
           rm.end.store(u0, std::memory_order_relaxed);
           rm.state.store(1, std::memory_order_release);
         } else {
-          if (realize_remote_map(eid, m0, m1 - m0, offset, prot, copy || imm))
-            record_completed_remote(m0, m1);
+          if (realize_remote_map(eid, m0, m1 - m0, offset, prot, copy, imm))
+            record_completed_mapping(m0, m1, PROT_READ);
           rm.state.store(0, std::memory_order_release);
           port_gone(static_cast<uint64_t>(eid));
         }
       }
     }
-    invalidate_completed_remote(u0, u1);
   }
+  invalidate_completed_mapping(u0, u1);
   if (g_local_count.load(std::memory_order_relaxed) == 0) return;
   LocalGuard lg;
   remove_overlap_locked(u0, u1);
@@ -992,8 +1237,13 @@ void on_unmap(uint64_t addr, uint64_t len) {
 
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   if (!len) return;
-  if (!(new_prot & PROT_READ) && addr < kRemoteHi && addr + len > kRemoteLo)
-    invalidate_completed_remote(addr, addr + len);
+  bump_maps_gen();
+  g_regions.forget(addr, addr + len);  // (the host may yet refuse it: its map answers from now on)
+  // write_code restores RX. Stop rewriting as soon as a mapping requests
+  // any other protection, even if there are no CoW mappings to update.
+  if (new_prot != (PROT_READ | PROT_EXEC)) isa_compat::forget(addr, len);
+  if (!(new_prot & PROT_READ) || !(new_prot & PROT_WRITE))
+    invalidate_completed_mapping(addr, addr + len, new_prot);
   if (g_local_count.load(std::memory_order_relaxed) == 0) return;
   uint64_t lo = addr, hi = addr + len;
   LocalGuard lg;
@@ -1037,8 +1287,11 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot) {
 }
 
 void reset_local() {
+  bump_maps_gen();
   // Called during exec (single-threaded after fork): clear the spinlocks directly in case
   // another parent thread held them at the moment of fork(), matching vm::reset().
+  isa_compat::forget_all();
+  g_regions.reset(false);
   g_local_lock.clear(std::memory_order_relaxed);
   memset(g_local, 0, sizeof g_local);
   g_local_used = 0;
@@ -1052,6 +1305,8 @@ void reset_local() {
 }
 
 void reset_lock_after_fork() {
+  isa_compat::reset_after_fork();
+  g_regions.reset(true);
   g_local_lock.clear(std::memory_order_relaxed);
   g_completed_lock.clear(std::memory_order_relaxed);
   memset(g_completed, 0, sizeof g_completed);
@@ -1135,6 +1390,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
         close(fd);
         port_gone(static_cast<uint64_t>(sm.entry_id));
         if (mapped_ok) {
+          bump_maps_gen();
           ILOG(kVm, "vm_copy zero-copy %#llx+%#llx -> %#llx (entry %d)",
                (unsigned long long)src, (unsigned long long)size, (unsigned long long)dst, sm.entry_id);
           return 0;
@@ -1178,6 +1434,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
         close(fd);
         port_gone(static_cast<uint64_t>(idx));
         if (dst_ok) {
+          bump_maps_gen();
           ILOG(kVm, "vm_copy snapshot %#llx+%#llx -> %#llx (new entry %d)",
                (unsigned long long)src, (unsigned long long)size, (unsigned long long)dst, idx);
           return 0;
@@ -1199,9 +1456,11 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
   if (!len) return 4;
   if (parent) {
     uint64_t pidx = 0;
-    if (ipc::kobject_of(parent, &pidx) != mig::Kobj::kMemEntry || !retain(static_cast<int>(pidx))) return 4;
-    // A sub-range of an existing entry: share its object (offsets are applied at map).
-    *name = port_for(static_cast<int>(pidx));
+    if (ipc::kobject_of(parent, &pidx) != mig::Kobj::kMemEntry) return 4;
+    int idx = new_view(static_cast<int>(pidx), vm::round_down(offset), len, /*imm_filter=*/-1);
+    if (idx < 0) return 4;
+    *size = len;
+    *name = port_for(idx);
     return 0;
   }
 
@@ -1214,59 +1473,152 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     if (!vm::range_in_guest(addr, len)) return 1;
 
     // Check LocalMap FIRST (O(1), no /proc/self/maps scan, no throwaway backing file!).
+    // Supports both whole-entry reuse and sub-range views into an existing shared/CoW entry.
     LocalMap lm;
-    if (find_local_covering(addr, len, &lm) && lm.lo == addr && lm.file_off == 0) {
+    if (find_local_covering(addr, len, &lm)) {
+      uint64_t sub_off = lm.file_off + (addr - lm.lo);
       if (want_copy && lm.cow_ro && lm.immutable) {
-        bool imm = false;
-        if (retain(lm.entry_id, &imm) && imm) {
+        int idx = new_view(lm.entry_id, sub_off, len, /*imm_filter=*/1);
+        if (idx > 0) {
           *size = len;
-          *name = port_for(lm.entry_id);
-          ILOG(kVm, "memory entry from %#llx: zero-copy shares immutable entry %d",
-               (unsigned long long)offset, lm.entry_id);
+          *name = port_for(idx);
+          ILOG(kVm, "memory entry from %#llx: zero-copy shares immutable entry %d (+%#llx) as %d",
+               (unsigned long long)offset, lm.entry_id, (unsigned long long)sub_off, idx);
           return 0;
         }
       } else if (!want_copy && lm.shared && !lm.immutable) {
-        bool imm = false;
-        if (retain(lm.entry_id, &imm) && !imm) {
+        int idx = new_view(lm.entry_id, sub_off, len, /*imm_filter=*/0);
+        if (idx > 0) {
           *size = len;
-          *name = port_for(lm.entry_id);
-          ILOG(kVm, "memory entry from %#llx: shares entry %d", (unsigned long long)offset, lm.entry_id);
+          *name = port_for(idx);
+          ILOG(kVm, "memory entry from %#llx: shares entry %d (+%#llx) as %d",
+               (unsigned long long)offset, lm.entry_id, (unsigned long long)sub_off, idx);
           return 0;
         }
       }
     }
 
-    // Fallback check only when creating a shared entry from an existing shared entry not in LocalMap.
-    if (!want_copy && g_local_count.load(std::memory_order_relaxed) >= kLocalMaps) {
-      int shared_id = entry_backing_maps(addr);
-      bool imm = false;
-      if (shared_id > 0 && retain(shared_id, &imm)) {
-        if (!imm) {
+    // Fallback check when creating a shared entry from an existing shared mapping not in LocalMap
+    // (e.g. created via mach_vm_remap / share_at, remote mapping, or LocalMap eviction).
+    if (!want_copy) {
+      uint64_t sub_off = 0;
+      int shared_id = entry_backing_maps(addr, len, &sub_off);
+      if (shared_id > 0) {
+        int idx = new_view(shared_id, sub_off, len, /*imm_filter=*/0);
+        if (idx > 0) {
           *size = len;
-          *name = port_for(shared_id);
-          ILOG(kVm, "memory entry from %#llx: shares entry %d", (unsigned long long)offset, shared_id);
+          *name = port_for(idx);
+          ILOG(kVm, "memory entry from %#llx: shares mapped entry %d (+%#llx) as %d",
+               (unsigned long long)offset, shared_id, (unsigned long long)sub_off, idx);
           return 0;
         }
-        port_gone(static_cast<uint64_t>(shared_id));
       }
     }
   }
 
   int idx = -1;
-  int fd = new_backing(len, &idx, /*immutable=*/!named_create && want_copy);
+  const Ledger ledger = !named_create                    ? Ledger::kNone
+                        : (permission & 0x040000 /*PURGABLE*/) ? Ledger::kPurgeable
+                        : (permission & 0x002000 /*LEDGER_TAGGED*/) ? Ledger::kTagged
+                                                                    : Ledger::kNone;
+  int fd = new_backing(len, &idx, /*immutable=*/!named_create && want_copy, ledger);
   if (fd < 0) return 6;  // KERN_RESOURCE_SHORTAGE
 
   if (!named_create) {
+    struct ShareSlice {
+      uint64_t lo;
+      uint64_t hi;
+      int prot;
+    };
+    std::vector<ShareSlice> slices;
+    bool any_exec_slice = false;
+    bool need_exec_rw = false;
+    if (!want_copy) {
+      prepare_write(addr, len);
+      uint64_t cursor = addr;
+      const uint64_t end = addr + len;
+      bool covered = true;
+      visit_maps(addr, [&](uint64_t lo, uint64_t hi, uint64_t, int host_prot, bool, const char*) {
+        if (lo > cursor) {
+          covered = false;
+          return false;
+        }
+        if (hi <= cursor) return true;
+        const uint64_t s_hi = std::min(hi, end);
+        if (host_prot == PROT_NONE) {
+          for (uint64_t p = cursor; p < s_hi; p += vm::kPage) {
+            if (vm::is_free(p, vm::kPage)) {
+              covered = false;
+              return false;
+            }
+          }
+        }
+        const int vprot = logical_prot(cursor, host_prot);
+        const bool is_exec = (vprot & PROT_EXEC) != 0;
+        const int sprot = is_exec ? (vprot | PROT_READ) : (PROT_READ | PROT_WRITE);
+        if (is_exec) {
+          any_exec_slice = true;
+          if (sprot & PROT_WRITE) need_exec_rw = true;
+        }
+        if (!slices.empty() && slices.back().hi == cursor && slices.back().prot == sprot) {
+          slices.back().hi = s_hi;
+        } else {
+          slices.push_back({cursor, s_hi, sprot});
+        }
+        cursor = s_hi;
+        return cursor < end;
+      });
+      if (!covered || cursor < end || slices.empty()) {
+        close(fd);
+        port_gone(static_cast<uint64_t>(idx));
+        return 1;  // KERN_INVALID_ADDRESS
+      }
+      if (any_exec_slice) {
+        // Probe shared executable mapping support on fd before modifying any caller VMA so
+        // SELinux EACCES fails cleanly without partially replacing a multi-VMA range.
+        bool allow_exec_rw = false;
+        if (need_exec_rw) {
+          void* p = mmap(nullptr, vm::kPage, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED, fd, 0);
+          if (p != MAP_FAILED) {
+            munmap(p, vm::kPage);
+            allow_exec_rw = true;
+          }
+        }
+        bool allow_exec_rx = allow_exec_rw;
+        int probe_err = 0;
+        if (!allow_exec_rx) {
+          void* p = mmap(nullptr, vm::kPage, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+          if (p != MAP_FAILED) {
+            munmap(p, vm::kPage);
+            allow_exec_rx = true;
+          } else {
+            probe_err = errno;
+          }
+        }
+        if (!allow_exec_rx) {
+          close(fd);
+          port_gone(static_cast<uint64_t>(idx));
+          return probe_err == EACCES ? 2 : 1;
+        }
+        if (!allow_exec_rw) {
+          for (auto& s : slices) {
+            if (s.prot & PROT_EXEC) s.prot &= ~PROT_WRITE;
+          }
+        }
+      }
+    }
+
+    MapInfo src_mi{};
+    const bool have_src_mi = want_copy && map_info(addr, &src_mi) && src_mi.lo <= addr;
+    const bool src_is_exec = have_src_mi && (src_mi.prot & PROT_EXEC);
+
     // If making a large VM_COPY snapshot from a private mapping, also CoW-guard src so any
     // repeat VM_COPY on the same unmodified buffer hits zero-copy too.
     bool guarded = false;
-    int orig_prot = PROT_READ | PROT_WRITE;
-    if (want_copy && len >= kCowMinSize) {
-      MapInfo mi;
-      if (map_info(addr, &mi) && mi.lo <= addr && addr + len <= mi.hi && !mi.shared && (mi.prot & PROT_READ)) {
-        orig_prot = mi.prot;
-        guarded = begin_cow_guard(addr, len, orig_prot);
-      }
+    int orig_prot = have_src_mi ? src_mi.prot : (PROT_READ | PROT_WRITE);
+    if (want_copy && len >= kCowMinSize && !src_is_exec &&
+        have_src_mi && addr + len <= src_mi.hi && !src_mi.shared && (src_mi.prot & PROT_READ)) {
+      guarded = begin_cow_guard(addr, len, orig_prot);
     }
 
     void* tmp = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -1282,21 +1634,29 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     if (want_copy) {
       if (guarded) commit_cow_guard(addr, len, idx, fd, orig_prot);
     } else {
-      // Shared extract (VM_SHARE or plain named entry): replace owner's mapping with MAP_SHARED
-      // so both sides see the same pages, and record it in LocalMap.
+      // Shared extract (VM_SHARE or plain named entry): replace each VMA slice of the owner's
+      // range with MAP_SHARED onto fd at its relative offset, preserving per-VMA PROT_EXEC.
+      for (const auto& s : slices) {
+        void* sr = mmap(reinterpret_cast<void*>(s.lo), s.hi - s.lo, s.prot,
+                        MAP_SHARED | MAP_FIXED, fd, static_cast<off_t>(s.lo - addr));
+        if (sr == MAP_FAILED) {
+          const int err = errno;
+          bump_maps_gen();
+          close(fd);
+          port_gone(static_cast<uint64_t>(idx));
+          return err == EACCES ? 2 : 1;
+        }
+        if (s.prot & PROT_EXEC) {
+          __builtin___clear_cache(reinterpret_cast<char*>(s.lo), reinterpret_cast<char*>(s.hi));
+        }
+      }
       vm::note_ro_cache_write(addr, len);
-      {
-        LocalGuard lg;
-        remove_overlap_locked(addr, addr + len);
-      }
-      if (mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
-               MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) {
-        close(fd);
-        port_gone(static_cast<uint64_t>(idx));
-        return 1;
-      }
       LocalGuard lg;
-      insert_slot_locked({addr, addr + len, idx, 0, PROT_READ | PROT_WRITE, false, true, false});
+      remove_overlap_locked(addr, addr + len);
+      for (const auto& s : slices) {
+        insert_slot_locked({s.lo, s.hi, idx, s.lo - addr, s.prot, false, true, false});
+      }
+      bump_maps_gen();
     }
   }
 
@@ -1308,30 +1668,55 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
   return 0;
 }
 
+Ledger ledger_of(uint64_t index) {
+  ensure_table();
+  shm::Hold h(g->lock);
+  if (index == 0 || index >= kEntries || !g->entries[index].used) return Ledger::kNone;
+  return g->entries[index].ledger;
+}
+
 int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags,
               uint64_t offset, bool copy, int cur_prot) {
   ensure_table();
   Entry e{};
+  int file_id = static_cast<int>(index);
+  uint64_t backing_size = 0;
   {
     shm::Hold h(g->lock);
     if (index == 0 || index >= kEntries) return 4;
     e = g->entries[index];
+    if (e.used) {
+      if (e.backing > 0) {
+        file_id = e.backing;
+        if (file_id >= kEntries || !g->entries[file_id].used) return 4;
+        backing_size = g->entries[file_id].size;
+      } else {
+        backing_size = e.size;
+      }
+    }
   }
   if (!e.used) return 4;
+  if (size > UINT64_MAX - (vm::kPage - 1)) return 4;
   if (!size) size = e.size > offset ? e.size - offset : 0;
   uint64_t len = vm::round_up(size);
   if (!len) return 4;
+  if (e.backing > 0) {
+    if (offset > e.size || len > e.size - offset || e.base > UINT64_MAX - offset) return 4;
+  } else if (offset > UINT64_MAX - len) {
+    return 4;
+  }
 
+  const uint64_t file_off = e.base + offset;
   const bool use_private = copy || e.immutable;
-  const bool need_grow = offset + len > e.size;
-  int fd = fd_for(static_cast<int>(index), /*rdonly=*/use_private && !need_grow);
+  const bool need_grow = e.backing == 0 && file_off + len > backing_size;
+  int fd = fd_for(file_id, /*rdonly=*/use_private && !need_grow);
   if (fd < 0) return 4;
   // The mapping may reach past the object's end (rounded sizes, offsets into it): grow
   // the file so those pages read as zeros instead of raising SIGBUS.
   if (need_grow) {
     struct stat st;
-    if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < offset + len)
-      (void)ftruncate(fd, static_cast<off_t>(offset + len));
+    if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < file_off + len)
+      (void)ftruncate(fd, static_cast<off_t>(file_off + len));
   }
   uint64_t addr = *addr_io;
   // Reserve the range like an anonymous allocation, then put the object there.
@@ -1347,29 +1732,64 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   if (track_cow) {
     LocalGuard lg;
     remove_overlap_locked(addr, addr + len);
-    tracked = insert_slot_locked({addr, addr + len, static_cast<int>(index), offset, prot, true, false, true});
+    tracked = insert_slot_locked({addr, addr + len, file_id, file_off, prot, true, false, true});
     if (!tracked) map_prot = prot;
   }
+  // A copy=true mapping of a mutable (!e.immutable) entry must not share page-cache pages
+  // with MAP_SHARED writers (Linux MAP_PRIVATE on a file observes MAP_SHARED writes to
+  // clean RX pages); materialize copy=true executable snapshots into anonymous pages up front,
+  // and also fall back to anonymous pages when SELinux refuses MAP_PRIVATE PROT_EXEC on
+  // immutable app_data_file entries with EACCES.
+  if (copy && !e.immutable && (prot & PROT_EXEC)) {
+    if (tracked) on_unmap(addr, len);
+    bool ok = map_private_exec_from_fd(fd, addr, len, file_off, prot);
+    close(fd);
+    if (!ok) {
+      vm::release(addr, len);
+      return 2;  // KERN_PROTECTION_FAILURE
+    }
+    *addr_io = addr;
+    return 0;
+  }
   void* r = mmap(reinterpret_cast<void*>(addr), len, map_prot,
-                 (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd, static_cast<off_t>(offset));
-  close(fd);
+                 (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd, static_cast<off_t>(file_off));
   if (r == MAP_FAILED) {
+    const int err = errno;
+    if (use_private && (prot & PROT_EXEC) && err == EACCES) {
+      if (tracked) on_unmap(addr, len);
+      bool ok = map_private_exec_from_fd(fd, addr, len, file_off, prot);
+      close(fd);
+      if (!ok) {
+        vm::release(addr, len);
+        return 2;  // KERN_PROTECTION_FAILURE
+      }
+      *addr_io = addr;
+      ILOG(kVm, "map private exec memory entry %llu (file %d+%#llx) at %#llx+%#llx",
+           (unsigned long long)index, file_id, (unsigned long long)file_off,
+           (unsigned long long)addr, (unsigned long long)len);
+      return 0;
+    }
+    close(fd);
     if (tracked) on_unmap(addr, len);
     vm::release(addr, len);
-    return 3;
+    return (!use_private && (prot & PROT_EXEC) && (err == EACCES || err == EPERM)) ? 2 : 3;
   }
+  close(fd);
+  if (prot & PROT_EXEC)
+    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
   if (!tracked) {
     LocalGuard lg;
     remove_overlap_locked(addr, addr + len);
     if (!use_private) {
-      insert_slot_locked({addr, addr + len, static_cast<int>(index), offset, prot, false, true, false});
+      insert_slot_locked({addr, addr + len, file_id, file_off, prot, false, true, false});
     } else if (e.immutable && !(prot & PROT_WRITE)) {
-      insert_slot_locked({addr, addr + len, static_cast<int>(index), offset, prot, true, false, true});
+      insert_slot_locked({addr, addr + len, file_id, file_off, prot, true, false, true});
     }
   }
+  bump_maps_gen();
   *addr_io = addr;
-  ILOG(kVm, "map memory entry %llu at %#llx+%#llx", (unsigned long long)index, (unsigned long long)addr,
-       (unsigned long long)len);
+  ILOG(kVm, "map memory entry %llu (file %d+%#llx) at %#llx+%#llx", (unsigned long long)index, file_id,
+       (unsigned long long)file_off, (unsigned long long)addr, (unsigned long long)len);
   return 0;
 }
 
@@ -1448,6 +1868,7 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
     safe_copy_from_guest(reinterpret_cast<void*>(addr), start, len, -1);
     mprotect(reinterpret_cast<void*>(addr), len, mi.prot);
   }
+  if (!shared) bump_maps_gen();
   *addr_io = addr + off_in_page;
   *cur = mi.prot;
   *max = 7;
@@ -1480,24 +1901,53 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
   ensure_table();
   if (ipc::pid_of_task(target_task) < 0) return 4;
   Entry e{};
+  int file_id = 0;
+  uint64_t backing_size = 0;
   bool imm = false;
-  if (index == 0 || index >= kEntries || !retain(static_cast<int>(index), &imm)) return 4;
   {
     shm::Hold h(g->lock);
+    if (index == 0 || index >= kEntries || !g->entries[index].used) return 4;
     e = g->entries[index];
+    file_id = e.backing > 0 ? e.backing : static_cast<int>(index);
+    if (file_id <= 0 || file_id >= kEntries || !g->entries[file_id].used) return 4;
+    __atomic_add_fetch(&g->entries[file_id].ports, 1, __ATOMIC_ACQ_REL);
+    backing_size = g->entries[file_id].size;
+    imm = g->entries[file_id].immutable;
+  }
+  if (size > UINT64_MAX - (vm::kPage - 1)) {
+    port_gone(static_cast<uint64_t>(file_id));
+    return 4;
   }
   if (!size) size = e.size > offset ? e.size - offset : 0;
   uint64_t len = vm::round_up(size);
-  if (!len) {
-    port_gone(index);
+  if (!len || (e.backing > 0 ? (offset > e.size || len > e.size - offset || e.base > UINT64_MAX - offset)
+                             : (offset > UINT64_MAX - len))) {
+    port_gone(static_cast<uint64_t>(file_id));
     return 4;
   }
-  if (offset + len > e.size) {
-    int fd = fd_for(static_cast<int>(index), false);
+  const int eff_prot = cur_prot ? (cur_prot & 7) : (PROT_READ | PROT_WRITE);
+  if (!copy && !imm && (eff_prot & PROT_EXEC)) {
+    int pfd = fd_for(file_id, /*rdonly=*/!(eff_prot & PROT_WRITE));
+    if (pfd < 0) {
+      port_gone(static_cast<uint64_t>(file_id));
+      return 4;
+    }
+    void* probe = mmap(nullptr, vm::kPage, eff_prot, MAP_SHARED, pfd, 0);
+    const int err = probe == MAP_FAILED ? errno : 0;
+    if (probe != MAP_FAILED) munmap(probe, vm::kPage);
+    close(pfd);
+    if (probe == MAP_FAILED) {
+      port_gone(static_cast<uint64_t>(file_id));
+      return (err == EACCES || err == EPERM) ? 2 : 3;
+    }
+  }
+  const uint64_t file_off = e.base + offset;
+  if (e.backing == 0 && file_off + len > backing_size) {
+    int fd = fd_for(file_id, false);
     if (fd >= 0) {
       struct stat st;
-      if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < offset + len)
-        (void)ftruncate(fd, static_cast<off_t>(offset + len));
+      if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < file_off + len)
+        (void)ftruncate(fd, static_cast<off_t>(file_off + len));
       close(fd);
     }
   }
@@ -1527,17 +1977,17 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     RemoteMap& rm = g->remote[slot];
     rm.state.store(3, std::memory_order_relaxed);
     rm.target_task.store(target_task, std::memory_order_relaxed);
-    rm.entry_id = static_cast<int32_t>(index);
-    rm.prot = cur_prot ? (cur_prot & 7) : (PROT_READ | PROT_WRITE);
+    rm.entry_id = file_id;
+    rm.prot = eff_prot;
     rm.addr.store(addr, std::memory_order_relaxed);
     rm.end.store(addr + len, std::memory_order_relaxed);
-    rm.offset = offset;
+    rm.offset = file_off;
     rm.copy = copy;
     rm.immutable = imm;
     rm.state.store(1, std::memory_order_release);
   }
   if (slot < 0) {
-    port_gone(index);
+    port_gone(static_cast<uint64_t>(file_id));
     ILOG(kVm, "remote map entry %llu into task %d failed: pending table full",
          (unsigned long long)index, target_task);
     return 3;  // KERN_NO_SPACE
@@ -1627,9 +2077,8 @@ bool on_remote_fault(uint64_t fault_addr) {
       uint64_t len = m1 - m0;
       uint64_t offset = rm.offset;
       int prot = rm.prot;
-      bool use_private = rm.copy || rm.immutable;
-      bool ok = realize_remote_map(eid, m0, len, offset, prot, use_private);
-      if (ok) record_completed_remote(m0, m1);
+      bool ok = realize_remote_map(eid, m0, len, offset, prot, rm.copy, rm.immutable);
+      if (ok) record_completed_mapping(m0, m1, PROT_READ);
       // Release the pending slot's reference now that the live VMA (or failure) owns the outcome.
       rm.state.store(0, std::memory_order_release);
       port_gone(static_cast<uint64_t>(eid));
@@ -1640,7 +2089,7 @@ bool on_remote_fault(uint64_t fault_addr) {
   // A peer thread may have finished realizing the mapping and cleared its pending slot before
   // we entered this handler. Allow a single retry for that completed mapping generation; a second
   // fault on the same page and generation is a genuine protection fault and returns false.
-  return retry_completed_remote(fault_addr);
+  return retry_completed_mapping(fault_addr, PROT_READ);
 }
 
 }  // namespace idroid::memobj

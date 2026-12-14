@@ -20,6 +20,8 @@ struct Plane {
   uint64_t width, height, offset, bytes_per_row, size;
   uint16_t bytes_per_element;
   uint8_t element_width, element_height;
+  uint64_t base = 0;  // IOSurfacePlaneBase: byte offset of plane backing start (<= offset when extended pixels exist)
+  bool has_base = false;
 };
 
 // The creation properties that decide a surface's layout (0: derive it).
@@ -29,10 +31,18 @@ struct Props {
   uint16_t bytes_per_element;
   uint8_t element_width, element_height;
   Plane planes[4];
+  uint64_t offset = 0;  // IOSurfaceOffset: byte offset of visible pixel (0, 0) for single-plane surfaces
 };
 
 // Derives missing stride/size fields and checks that explicit strides and sizes hold every row's elements.
 bool layout(Props& p);
+
+// A surface's bulk attachments (colour description, alpha, ...): every client reads them from the
+// surface's shared state page. Puts those of `changed` (IOSurface.framework's mask) from `from`,
+// which has the first `have` bytes of them, into the ones at `at`; with no `from` takes them away,
+// which leaves zeros.
+constexpr uint64_t kBulkAttachments = 0x84;
+void set_bulk_attachments(uint8_t* at, const uint8_t* from, uint64_t have, uint64_t changed);
 
 // Creates the shared table (first process, before any fork).
 void init();

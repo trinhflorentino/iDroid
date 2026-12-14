@@ -198,6 +198,15 @@ build_driver() {
     else
         build_turnip "$D"
     fi
+    if [ -n "${PANVK:-}" ]; then
+        if [ ! -s "${PANVK_NOTICES:-}" ]; then
+            echo "PANVK=$PANVK needs PANVK_NOTICES=FILE: its Mesa, and the copyright notices and terms of what is built into it" >&2
+            exit 1
+        fi
+        cp "$PANVK" "$D/libvulkan_panfrost.so"
+    else
+        rm -f "$D/libvulkan_panfrost.so"
+    fi
     {
         if [ -n "${TURNIP:-}" ]; then
             echo "== Turnip (libvulkan_freedreno.so), built elsewhere"
@@ -206,6 +215,10 @@ build_driver() {
             echo "== Mesa $(cat "$GPU_SRC/mesa/VERSION" 2>/dev/null) (Turnip, libvulkan_freedreno.so)"
             cat "$GPU_SRC/mesa/docs/license.rst"; echo
             turnip_notices
+        fi
+        if [ -n "${PANVK:-}" ]; then
+            echo "== PanVK (libvulkan_panfrost.so), built elsewhere"
+            cat "$PANVK_NOTICES"; echo
         fi
         echo "== libadrenotools"; cat "$GPU_SRC/libadrenotools/LICENSE"; echo
         echo "== linkernsbypass (libadrenotools)"; cat "$GPU_SRC/libadrenotools/lib/linkernsbypass/LICENSE"; echo

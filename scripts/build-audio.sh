@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Builds the guest audio driver (guest/audio: a CoreAudio server plug-in, arm64e, iOS SDK)
-# into build/guest-audio/iDroidAudio.driver, the bundle as it goes into the root's
-# /Library/Audio/Plug-Ins/HAL (scripts/install-audio.sh puts it there).
+# Builds the guest audio driver (guest/audio: a CoreAudio server plug-in, arm64e) into
+# build/guest-audio/iDroidAudio.driver (iOS SDK) and build/guest-audio-mac/iDroidAudio.driver
+# (macOS SDK, Contents/MacOS bundle layout), as they go into the root's /Library/Audio/Plug-Ins/HAL.
 set -e
 cd "$(dirname "$0")/.."
 O=build/guest-audio/iDroidAudio.driver
@@ -15,3 +15,12 @@ rm -rf "$O/iDroidAudio.dSYM"
 codesign -f -s - "$O/iDroidAudio" 2>/dev/null
 cp guest/audio/Info.plist "$O/Info.plist"
 ls -l "$O"
+
+M=build/guest-audio-mac/iDroidAudio.driver
+rm -rf "$M" && mkdir -p "$M/Contents/MacOS"
+xcrun -sdk macosx clang -arch arm64e -mmacosx-version-min=15.0 -O1 -g -Wall -Wno-unused-parameter -bundle \
+  -framework CoreFoundation -framework CoreAudio guest/audio/idroid_audio.c -o "$M/Contents/MacOS/iDroidAudio"
+rm -rf "$M/Contents/MacOS/iDroidAudio.dSYM"
+codesign -f -s - "$M/Contents/MacOS/iDroidAudio" 2>/dev/null
+cp guest/audio/Info-mac.plist "$M/Contents/Info.plist"
+ls -l "$M/Contents/MacOS"

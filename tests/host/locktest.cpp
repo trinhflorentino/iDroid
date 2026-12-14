@@ -18,6 +18,7 @@
 #include <sys/mman.h>
 
 #include "../../kernel/bsd_lock.h"
+#include "../../kernel/commpage.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/vm.h"
@@ -108,6 +109,20 @@ int main() {
   shm::init();
   Shared* s = shm::make<Shared>();
   int failures = 0;
+
+  // A bad counter rate stretches both the lock spin window and guest deadlines.
+  timespec before, after;
+  clock_gettime(CLOCK_MONOTONIC_RAW, &before);
+  const auto start = commpage::absolute_time();
+  usleep(100000);
+  const auto elapsed = commpage::absolute_time() - start;
+  clock_gettime(CLOCK_MONOTONIC_RAW, &after);
+  const double wall = after.tv_sec - before.tv_sec + (after.tv_nsec - before.tv_nsec) / 1e9;
+  const double guest = double(elapsed) / commpage::frequency();
+  printf("clock: reported %llu Hz, selected %llu Hz, guest %.6f s, host %.6f s\n",
+         (unsigned long long)commpage::reported_frequency(),
+         (unsigned long long)commpage::host_frequency(), guest, wall);
+  if (guest < wall * 0.98 || guest > wall * 1.02) failures++;
 
   // 1. Eight processes add to a counter under the lock.
   constexpr int kProcs = 8, kRounds = 200000;
@@ -201,9 +216,89 @@ int main() {
     }
   }
 
-  // 4. And the lock works afterwards.
+  // 4. Concurrent near-capacity refills must see spares published by sibling refills
+  //    rather than falsely declaring arena exhaustion.
+  bool refill_ok = true;
+  for (int trial = 0; trial < 8; ++trial) {
+    fflush(stdout);
+    pid_t runner = fork();
+    if (runner == 0) {
+      shm::init();
+      auto* go = static_cast<std::atomic<uint32_t>*>(
+          mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+      if (go == MAP_FAILED) _exit(2);
+      go->store(0, std::memory_order_relaxed);
+      // Reserve all but 4096 bytes (4 x 1024-byte blocks) of the 8 GiB virtual arena.
+      void* pad = shm::alloc((8ull << 30) - 8192 - 16);
+      if (!pad) _exit(2);
+      pid_t racers[4];
+      for (int i = 0; i < 4; ++i) {
+        if ((racers[i] = fork()) == 0) {
+          while (!go->load(std::memory_order_acquire)) {}
+          void* p = shm::alloc(512);  // 1024-byte class (batch=4)
+          if (!p) _exit(1);
+          static_cast<volatile uint8_t*>(p)[0] = 0x5a;
+          _exit(0);
+        }
+      }
+      go->store(1, std::memory_order_release);
+      int ok_children = 0;
+      for (pid_t r : racers) {
+        int st = 0;
+        waitpid(r, &st, 0);
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 0) ok_children++;
+      }
+      munmap(go, 4096);
+      _exit(ok_children == 4 ? 0 : 1);
+    }
+    int st = 0;
+    waitpid(runner, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) refill_ok = false;
+  }
+  if (!refill_ok) failures++;
+  printf("near-capacity concurrent refill: %s\n", refill_ok ? "ok" : "FAILED");
+
+  // 5. And the lock works afterwards.
   s->lock.lock();
   s->lock.unlock();
+
+  // 5. Core macOS and iOS daemons are protected from memory-pressure shedding.
+  const char* must_protect[] = {
+      "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer",
+      "/usr/libexec/hidd",
+      "/usr/libexec/opendirectoryd",
+      "/usr/libexec/diskarbitrationd",
+      "/System/Library/CoreServices/logind",
+      "/System/Library/CoreServices/iconservicesd",
+      "/System/Library/CoreServices/launchservicesd",
+      "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/CarbonCore.framework/Versions/A/Support/coreservicesd",
+      "/usr/libexec/secinitd",
+      "/System/Library/Frameworks/LocalAuthentication.framework/Support/coreauthd",
+      "/usr/libexec/amfid",
+      "/usr/libexec/pboard",
+      "/usr/libexec/xpcproxy",
+      "/usr/sbin/coreaudiod",
+      "/usr/libexec/idroid-dns",
+  };
+  for (const char* p : must_protect) {
+    if (!proc::is_protected_daemon(p)) {
+      printf("protected_daemon(%s): FAILED (expected true)\n", p);
+      failures++;
+    }
+  }
+  const char* may_shed[] = {
+      nullptr,
+      "",
+      "/usr/libexec/some_noncore_helper",
+      "/System/Library/PrivateFrameworks/Foo.framework/XPCServices/bar",
+  };
+  for (const char* p : may_shed) {
+    if (proc::is_protected_daemon(p)) {
+      printf("protected_daemon(%s): FAILED (expected false)\n", p ? p : "null");
+      failures++;
+    }
+  }
+
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;
 }
