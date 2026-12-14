@@ -87,6 +87,8 @@ void kobject_destroy(uint32_t name);
 mig::Kobj kobject_of(uint32_t name, uint64_t* data = nullptr);
 // Stable identity of an alive `kind` kernel object owned by this task behind `name` (0 if not).
 uint64_t kobject_key(uint32_t name, mig::Kobj kind);
+// Monotonic per-task counter bumped whenever any kThread right in this task is dropped or killed.
+uint64_t thread_kobj_gen();
 // Inserts a send right in this task's space to the alive `kind` kernel object identified
 // by `key` (returns its name, or 0 if it is no longer alive in this task).
 uint32_t kobject_copyout_send(uint64_t key, mig::Kobj kind);

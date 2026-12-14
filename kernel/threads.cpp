@@ -93,6 +93,7 @@ struct Worker {
   uint64_t stack_base;  // guard page at stack_base
   uint32_t port;
   uint64_t port_key = 0;
+  uint64_t synced_kobj_gen = 0;
   std::atomic<int> wake{0};
   Request req{};
   Worker* next_idle = nullptr;
@@ -267,8 +268,13 @@ void start_worker(const Request& rq) {
 // w->port (and any active workloop servicer/owner record) synchronized with th->thread_port
 // if the guest dropped its send right or M_thread_self_trap restored a new port name.
 void sync_worker_port(ThreadHost* th, Worker* w) {
+  const uint64_t gen = ipc::thread_kobj_gen();
   uint32_t old_port = w->port;
   uint32_t cur = th->thread_port;
+  if (__builtin_expect(gen != 0 && w->port_key != 0 && old_port != 0 && cur == old_port &&
+                       w->synced_kobj_gen == gen,
+                       1))
+    return;
   uint64_t cur_key = cur ? ipc::kobject_key(cur, mig::Kobj::kThread) : 0;
   if (!w->port_key || cur_key != w->port_key) {
     cur = ipc::kobject_copyout_send(w->port_key, mig::Kobj::kThread);
@@ -289,6 +295,7 @@ void sync_worker_port(ThreadHost* th, Worker* w) {
       kevent::workloop_rebind_thread(w->serving_wl, old_port, cur);
     w->port = cur;
   }
+  w->synced_kobj_gen = gen;
 }
 
 // Blocks until start_worker hands this worker a request (w->req).

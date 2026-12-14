@@ -175,6 +175,7 @@ struct Task {
   bool fileports_pending;       // another task released a fileport we hold
   uint32_t owned;               // ports with owner_task == this task
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
+  std::atomic<uint64_t> thread_kobj_gen;  // bumped when any kThread right in this task drops or dies
   bool ever_used;               // slot has been allocated at least once
 };
 
@@ -475,6 +476,11 @@ void notify(NotifyRef r, uint32_t msgid, uint32_t value);
 void free_name_in(int t, uint32_t name) {
   Entry* e = entry_in(t, name);
   if (!e) return;
+  if (e->port && e->port != kDead && e->port < kMaxPorts) {
+    const Port& p = g->ports[e->port];
+    if (p.kind == Kind::kKobj && p.kobj == mig::Kobj::kThread)
+      g->tasks[t].thread_kobj_gen.fetch_add(1, std::memory_order_release);
+  }
   uint32_t idx = index_of(name);
   NotifyRef dn = e->dn_notify;
   detach_dn_notify(t, idx, *e);
@@ -653,6 +659,8 @@ void eventlink_end(Port& p) {
 void drop_send(uint32_t id) {
   if (!id || id == kDead) return;
   Port& p = g->ports[id];
+  if (p.kind == Kind::kKobj && p.kobj == mig::Kobj::kThread && p.owner_task >= 0)
+    g->tasks[p.owner_task].thread_kobj_gen.fetch_add(1, std::memory_order_release);
   if (--p.srights <= 0) {
     p.srights = 0;
     if (p.ns_notify) {
@@ -790,7 +798,12 @@ void enqueue(uint32_t id, Msg* m) {
 void kill_port(uint32_t id, bool wake_self) {
   Port& p = g->ports[id];
   if (!p.used || !p.alive) return;
-  if (p.owner_task >= 0) owner_unlink(id);
+  const int32_t owner_task = p.owner_task;
+  if (owner_task >= 0) {
+    if (p.kind == Kind::kKobj && p.kobj == mig::Kobj::kThread)
+      g->tasks[owner_task].thread_kobj_gen.fetch_add(1, std::memory_order_release);
+    owner_unlink(id);
+  }
   if (log_on(Log::kMissing) && p.srights > 1 && !p.pd_notify && p.recv_task >= 0) {
     logf("ikernel: port %u dies with %d send rights (receiver pid %d)", id, p.srights,
          g->tasks[p.recv_task].pid);
@@ -1631,6 +1644,7 @@ int new_task(int32_t pid) {
     memset(static_cast<void*>(&tk), 0, sizeof tk);
     tk.used = true;
     tk.ever_used = true;
+    tk.thread_kobj_gen.store(1, std::memory_order_relaxed);
     tk.pid = pid;
     tk.name_next = 0x10;
     tk.name_hi = 0x10;
@@ -1958,6 +1972,11 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   if (p.kind != Kind::kKobj) return mig::Kobj::kNone;
   if (data) *data = p.kobj_data;
   return p.kobj;
+}
+
+uint64_t thread_kobj_gen() {
+  if (!g || g_task < 0 || g_task >= kMaxTasks) return 0;
+  return g->tasks[g_task].thread_kobj_gen.load(std::memory_order_acquire);
 }
 
 uint64_t kobject_key(uint32_t name, mig::Kobj kind) {
