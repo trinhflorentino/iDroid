@@ -1,0 +1,548 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C3=ACnh?= <trinhnt.tech@gmail.com>
+Date: Mon, 14 Dec 2026 20:52:25 +0700
+Subject: [PATCH] Compare copied host pages with 128-byte AArch64 NEON stripes
+ and stack Runs
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Use 128-byte (8 x uint8x16_t) NEON single-pass loads with four independent XOR/OR chains in Copied::copy_in_use and Copied::merge_back on AArch64, reading each guest byte once and extracting already-loaded u64 lanes when a stripe differs. Use Mycroft SWAR zero-byte detection in store() for the all-8-bytes-changed fast path and store Runs inline on the stack ([Range<usize>; MAX_RUNS]) to avoid per-sync heap allocations.
+
+On Mali-G68 (Safari/Settings scroll traces), rt copied scans 798-906 MB per 10 s (277-429 ms / 10 s), and simpleperf shows the two copied.rs inner loops taking 6.6% self time of reims-vgpu.grap + rt-handed-on.
+
+Upstream-Status: Pending
+Signed-off-by: Trình <trinhnt.tech@gmail.com>
+---
+ .../src/rt_platform/copied.rs                 | 462 ++++++++++++++----
+ 1 file changed, 375 insertions(+), 87 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 262e2c4783d2a76a191eb0ece319de48b20c55c5..06cd7dd8aeab11fe0d0e5b3ce1d14a3724ba4655 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -1297,37 +1297,10 @@ impl Copied {
+                 )
+             };
+             let mut changed = false;
+-            for i in (0..WORDS).step_by(4) {
+-                // SAFETY: `i + 3 < WORDS` and `src` spans `CHUNK` readable bytes; each word is
+-                // read once via raw pointer without forming a Rust reference over guest memory.
+-                let (n0, n1, n2, n3) = unsafe {
+-                    (
+-                        src.add(i).read_unaligned(),
+-                        src.add(i + 1).read_unaligned(),
+-                        src.add(i + 2).read_unaligned(),
+-                        src.add(i + 3).read_unaligned(),
+-                    )
+-                };
+-                let (w0, w1, w2, w3) = (was[i], was[i + 1], was[i + 2], was[i + 3]);
+-                if ((n0 ^ w0) | (n1 ^ w1) | (n2 ^ w2) | (n3 ^ w3)) == 0 {
+-                    continue;
+-                }
+-                changed = true;
+-                for (off, (now, old)) in [(n0, w0), (n1, w1), (n2, w2), (n3, w3)]
+-                    .into_iter()
+-                    .enumerate()
+-                {
+-                    if now != old {
+-                        let k = i + off;
+-                        // SAFETY: the word lies in the copy's first bytes, the length of the
+-                        // pages, 8-aligned as the copy is.
+-                        let to = unsafe { dst.add(8 * k) };
+-                        // SAFETY: as above.
+-                        written += unsafe { store(to, now, old, None) };
+-                        was[k] = now;
+-                    }
+-                }
+-            }
++            // SAFETY: `src` spans `CHUNK` readable bytes (`new`'s contract), `dst` spans `CHUNK`
++            // 8-aligned writable bytes, and `was` is `&mut [u64; WORDS]`.
++            let chunk_written = unsafe { copy_in_chunk(src, dst, was, &mut changed) };
++            written += chunk_written;
+             if changed {
+                 runs.add(chunk);
+             }
+@@ -1417,36 +1390,9 @@ impl Copied {
+                     self.home.as_ptr().add(at),
+                 )
+             };
+-            for i in (0..WORDS).step_by(4) {
+-                // SAFETY: `i + 3 < WORDS` and `src` spans `CHUNK` 8-aligned readable bytes.
+-                let (g0, g1, g2, g3) = unsafe {
+-                    (
+-                        src.add(i).read(),
+-                        src.add(i + 1).read(),
+-                        src.add(i + 2).read(),
+-                        src.add(i + 3).read(),
+-                    )
+-                };
+-                let (w0, w1, w2, w3) = (was[i], was[i + 1], was[i + 2], was[i + 3]);
+-                if ((g0 ^ w0) | (g1 ^ w1) | (g2 ^ w2) | (g3 ^ w3)) == 0 {
+-                    continue;
+-                }
+-                for (off, (gpu, old)) in [(g0, w0), (g1, w1), (g2, w2), (g3, w3)]
+-                    .into_iter()
+-                    .enumerate()
+-                {
+-                    if gpu != old {
+-                        let k = i + off;
+-                        // SAFETY: the word lies in the pages, 8-aligned as they are.
+-                        let to = unsafe { home.add(8 * k) };
+-                        // SAFETY: as above.
+-                        let cpu = unsafe { to.cast::<u64>().read_unaligned() };
+-                        // SAFETY: as above.
+-                        written += unsafe { store(to, gpu, old, Some(cpu)) };
+-                        was[k] = gpu;
+-                    }
+-                }
+-            }
++            // SAFETY: `src` spans `CHUNK` 8-aligned readable bytes, `home` spans `CHUNK` 8-aligned
++            // readable/writable bytes (`new`'s contract), and `was` is `&mut [u64; WORDS]`.
++            written += unsafe { merge_back_chunk(src, home, was) };
+         }
+         (written, scanned)
+     }
+@@ -1486,12 +1432,23 @@ impl Copied {
+ /// The runs of chunks a sync wrote into a copy, joined where they touch, for its announcement to
+ /// rt ("Announced to rt"): past [`MAX_RUNS`] of them, the span from the first's start to the last's
+ /// end, which may name bytes no write changed, so that one sync makes at most that many calls.
+-#[derive(Default)]
++/// Stored inline on the stack to avoid per-sync heap allocations.
+ struct Runs {
+-    runs: Vec<Range<usize>>,
++    runs: [Range<usize>; MAX_RUNS],
++    len: usize,
+     whole: Option<Range<usize>>,
+ }
+ 
++impl Default for Runs {
++    fn default() -> Self {
++        Self {
++            runs: std::array::from_fn(|_| 0..0),
++            len: 0,
++            whole: None,
++        }
++    }
++}
++
+ /// The most runs of chunks a sync announces apart ([`Runs`]).
+ const MAX_RUNS: usize = 16;
+ 
+@@ -1507,22 +1464,288 @@ impl Runs {
+             whole.end = whole.end.max(run.end);
+             return;
+         }
+-        let full = self.runs.len() == MAX_RUNS;
+-        match self.runs.last_mut() {
+-            Some(last) if last.end >= run.start => last.end = last.end.max(run.end),
+-            _ if full => self.whole = Some(self.runs[0].start..run.end),
+-            _ => self.runs.push(run),
++        if self.len > 0 {
++            let last = &mut self.runs[self.len - 1];
++            if last.end >= run.start {
++                last.end = last.end.max(run.end);
++                return;
++            }
+         }
++        if self.len == MAX_RUNS {
++            self.whole = Some(self.runs[0].start..run.end);
++        } else {
++            self.runs[self.len] = run;
++            self.len += 1;
++        }
++    }
++
++    /// The tracked disjoint runs while below [`MAX_RUNS`].
++    #[cfg(test)]
++    fn as_slice(&self) -> &[Range<usize>] {
++        &self.runs[..self.len]
+     }
+ 
+     /// Announces each run's bytes of `copied` to rt.
+     fn announce(self, copied: &Copied) {
+-        let runs = self.whole.map_or(self.runs, |whole| vec![whole]);
+-        for run in runs {
++        if let Some(whole) = self.whole {
++            copied.announce(whole.start * CHUNK..(whole.end * CHUNK).min(copied.len));
++            return;
++        }
++        for run in &self.runs[..self.len] {
+             copied.announce(run.start * CHUNK..(run.end * CHUNK).min(copied.len));
+         }
+     }
+ }
++
++/// Compares one [`CHUNK`] of guest pages at `src` against `was` in a single pass, writing any
++/// changed bytes into `dst` and updating `was`, and sets `*changed = true` if any byte differed.
++///
++/// On AArch64 with NEON, loads 128 bytes (8 × 128-bit vectors) per iteration into registers with
++/// four independent XOR/OR chains so unchanged stripes take one branch per 128 bytes and changed
++/// stripes extract their already-loaded `u64` lanes without re-reading guest memory.
++///
++/// # Safety
++///
++/// `src` spans [`CHUNK`] readable bytes; `dst` spans [`CHUNK`] 8-aligned writable bytes.
++unsafe fn copy_in_chunk(
++    src: *const u64,
++    dst: *mut u8,
++    was: &mut [u64; WORDS],
++    changed: &mut bool,
++) -> u64 {
++    let mut written = 0_u64;
++    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
++    {
++        use std::arch::aarch64::*;
++        const { assert!(WORDS.is_multiple_of(16)) };
++        let src_bytes = src.cast::<u8>();
++        let was_bytes = was.as_ptr().cast::<u8>();
++        for i in (0..WORDS).step_by(16) {
++            let byte_off = i * 8;
++            // SAFETY: `i + 15 < WORDS`, so `byte_off + 128 <= CHUNK` for both `src` and `was`.
++            // Each guest byte is read once via `vld1q_u8` into a NEON register.
++            let (n, w, any_diff) = unsafe {
++                let s = src_bytes.add(byte_off);
++                let b = was_bytes.add(byte_off);
++                let n0 = vld1q_u8(s);
++                let n1 = vld1q_u8(s.add(16));
++                let n2 = vld1q_u8(s.add(32));
++                let n3 = vld1q_u8(s.add(48));
++                let n4 = vld1q_u8(s.add(64));
++                let n5 = vld1q_u8(s.add(80));
++                let n6 = vld1q_u8(s.add(96));
++                let n7 = vld1q_u8(s.add(112));
++                let w0 = vld1q_u8(b);
++                let w1 = vld1q_u8(b.add(16));
++                let w2 = vld1q_u8(b.add(32));
++                let w3 = vld1q_u8(b.add(48));
++                let w4 = vld1q_u8(b.add(64));
++                let w5 = vld1q_u8(b.add(80));
++                let w6 = vld1q_u8(b.add(96));
++                let w7 = vld1q_u8(b.add(112));
++                let d0 = vorrq_u8(veorq_u8(n0, w0), veorq_u8(n1, w1));
++                let d1 = vorrq_u8(veorq_u8(n2, w2), veorq_u8(n3, w3));
++                let d2 = vorrq_u8(veorq_u8(n4, w4), veorq_u8(n5, w5));
++                let d3 = vorrq_u8(veorq_u8(n6, w6), veorq_u8(n7, w7));
++                let d = vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3));
++                let folded = vorr_u8(vget_low_u8(d), vget_high_u8(d));
++                let any_diff = vget_lane_u64(vreinterpret_u64_u8(folded), 0) != 0;
++                ([n0, n1, n2, n3, n4, n5, n6, n7], [w0, w1, w2, w3, w4, w5, w6, w7], any_diff)
++            };
++            if !any_diff {
++                continue;
++            }
++            *changed = true;
++            for v in 0..8 {
++                // SAFETY: lane indices 0 and 1 are in range for `uint64x2_t`.
++                let (lo_n, hi_n, lo_w, hi_w) = unsafe {
++                    let nv = vreinterpretq_u64_u8(n[v]);
++                    let wv = vreinterpretq_u64_u8(w[v]);
++                    (
++                        vgetq_lane_u64(nv, 0),
++                        vgetq_lane_u64(nv, 1),
++                        vgetq_lane_u64(wv, 0),
++                        vgetq_lane_u64(wv, 1),
++                    )
++                };
++                let k0 = i + 2 * v;
++                if lo_n != lo_w {
++                    // SAFETY: `8 * k0 + 8 <= CHUNK` and `dst` is 8-aligned.
++                    written += unsafe { store(dst.add(8 * k0), lo_n, lo_w, None) };
++                    was[k0] = lo_n;
++                }
++                let k1 = k0 + 1;
++                if hi_n != hi_w {
++                    // SAFETY: `8 * k1 + 8 <= CHUNK` and `dst` is 8-aligned.
++                    written += unsafe { store(dst.add(8 * k1), hi_n, hi_w, None) };
++                    was[k1] = hi_n;
++                }
++            }
++        }
++        return written;
++    }
++    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
++    {
++        for i in (0..WORDS).step_by(4) {
++            // SAFETY: `i + 3 < WORDS` and `src` spans `CHUNK` readable bytes; each word is
++            // read once via raw pointer without forming a Rust reference over guest memory.
++            let (n0, n1, n2, n3) = unsafe {
++                (
++                    src.add(i).read_unaligned(),
++                    src.add(i + 1).read_unaligned(),
++                    src.add(i + 2).read_unaligned(),
++                    src.add(i + 3).read_unaligned(),
++                )
++            };
++            let (w0, w1, w2, w3) = (was[i], was[i + 1], was[i + 2], was[i + 3]);
++            if ((n0 ^ w0) | (n1 ^ w1) | (n2 ^ w2) | (n3 ^ w3)) == 0 {
++                continue;
++            }
++            *changed = true;
++            for (off, (now, old)) in [(n0, w0), (n1, w1), (n2, w2), (n3, w3)]
++                .into_iter()
++                .enumerate()
++            {
++                if now != old {
++                    let k = i + off;
++                    // SAFETY: the word lies in the copy's first bytes, the length of the
++                    // pages, 8-aligned as the copy is.
++                    let to = unsafe { dst.add(8 * k) };
++                    // SAFETY: as above.
++                    written += unsafe { store(to, now, old, None) };
++                    was[k] = now;
++                }
++            }
++        }
++        written
++    }
++}
++
++/// Compares one [`CHUNK`] of GPU copy bytes at `src` against `was` in a single pass, writing any
++/// GPU-changed bytes into `home` where `home` still equals `was`, and updating `was`.
++///
++/// # Safety
++///
++/// `src` spans [`CHUNK`] 8-aligned readable bytes; `home` spans [`CHUNK`] 8-aligned readable and
++/// writable bytes.
++unsafe fn merge_back_chunk(src: *const u64, home: *mut u8, was: &mut [u64; WORDS]) -> u64 {
++    let mut written = 0_u64;
++    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
++    {
++        use std::arch::aarch64::*;
++        const { assert!(WORDS.is_multiple_of(16)) };
++        let src_bytes = src.cast::<u8>();
++        let was_bytes = was.as_ptr().cast::<u8>();
++        for i in (0..WORDS).step_by(16) {
++            let byte_off = i * 8;
++            // SAFETY: `i + 15 < WORDS`, so `byte_off + 128 <= CHUNK` for both `src` and `was`.
++            let (g, w, any_diff) = unsafe {
++                let s = src_bytes.add(byte_off);
++                let b = was_bytes.add(byte_off);
++                let g0 = vld1q_u8(s);
++                let g1 = vld1q_u8(s.add(16));
++                let g2 = vld1q_u8(s.add(32));
++                let g3 = vld1q_u8(s.add(48));
++                let g4 = vld1q_u8(s.add(64));
++                let g5 = vld1q_u8(s.add(80));
++                let g6 = vld1q_u8(s.add(96));
++                let g7 = vld1q_u8(s.add(112));
++                let w0 = vld1q_u8(b);
++                let w1 = vld1q_u8(b.add(16));
++                let w2 = vld1q_u8(b.add(32));
++                let w3 = vld1q_u8(b.add(48));
++                let w4 = vld1q_u8(b.add(64));
++                let w5 = vld1q_u8(b.add(80));
++                let w6 = vld1q_u8(b.add(96));
++                let w7 = vld1q_u8(b.add(112));
++                let d0 = vorrq_u8(veorq_u8(g0, w0), veorq_u8(g1, w1));
++                let d1 = vorrq_u8(veorq_u8(g2, w2), veorq_u8(g3, w3));
++                let d2 = vorrq_u8(veorq_u8(g4, w4), veorq_u8(g5, w5));
++                let d3 = vorrq_u8(veorq_u8(g6, w6), veorq_u8(g7, w7));
++                let d = vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3));
++                let folded = vorr_u8(vget_low_u8(d), vget_high_u8(d));
++                let any_diff = vget_lane_u64(vreinterpret_u64_u8(folded), 0) != 0;
++                ([g0, g1, g2, g3, g4, g5, g6, g7], [w0, w1, w2, w3, w4, w5, w6, w7], any_diff)
++            };
++            if !any_diff {
++                continue;
++            }
++            for v in 0..8 {
++                // SAFETY: lane indices 0 and 1 are in range for `uint64x2_t`.
++                let (lo_g, hi_g, lo_w, hi_w) = unsafe {
++                    let gv = vreinterpretq_u64_u8(g[v]);
++                    let wv = vreinterpretq_u64_u8(w[v]);
++                    (
++                        vgetq_lane_u64(gv, 0),
++                        vgetq_lane_u64(gv, 1),
++                        vgetq_lane_u64(wv, 0),
++                        vgetq_lane_u64(wv, 1),
++                    )
++                };
++                let k0 = i + 2 * v;
++                if lo_g != lo_w {
++                    // SAFETY: `8 * k0 + 8 <= CHUNK` and `home` is 8-aligned.
++                    let to = unsafe { home.add(8 * k0) };
++                    let cpu = unsafe { to.cast::<u64>().read_unaligned() };
++                    written += unsafe { store(to, lo_g, lo_w, Some(cpu)) };
++                    was[k0] = lo_g;
++                }
++                let k1 = k0 + 1;
++                if hi_g != hi_w {
++                    // SAFETY: `8 * k1 + 8 <= CHUNK` and `home` is 8-aligned.
++                    let to = unsafe { home.add(8 * k1) };
++                    let cpu = unsafe { to.cast::<u64>().read_unaligned() };
++                    written += unsafe { store(to, hi_g, hi_w, Some(cpu)) };
++                    was[k1] = hi_g;
++                }
++            }
++        }
++        return written;
++    }
++    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
++    {
++        for i in (0..WORDS).step_by(4) {
++            // SAFETY: `i + 3 < WORDS` and `src` spans `CHUNK` 8-aligned readable bytes.
++            let (g0, g1, g2, g3) = unsafe {
++                (
++                    src.add(i).read(),
++                    src.add(i + 1).read(),
++                    src.add(i + 2).read(),
++                    src.add(i + 3).read(),
++                )
++            };
++            let (w0, w1, w2, w3) = (was[i], was[i + 1], was[i + 2], was[i + 3]);
++            if ((g0 ^ w0) | (g1 ^ w1) | (g2 ^ w2) | (g3 ^ w3)) == 0 {
++                continue;
++            }
++            for (off, (gpu, old)) in [(g0, w0), (g1, w1), (g2, w2), (g3, w3)]
++                .into_iter()
++                .enumerate()
++            {
++                if gpu != old {
++                    let k = i + off;
++                    // SAFETY: the word lies in the pages, 8-aligned as they are.
++                    let to = unsafe { home.add(8 * k) };
++                    // SAFETY: as above.
++                    let cpu = unsafe { to.cast::<u64>().read_unaligned() };
++                    // SAFETY: as above.
++                    written += unsafe { store(to, gpu, old, Some(cpu)) };
++                    was[k] = gpu;
++                }
++            }
++        }
++        written
++    }
++}
++
++/// Whether any byte of `x` is zero (Mycroft SWAR test).
++#[inline(always)]
++fn has_zero_byte(x: u64) -> bool {
++    const LO_BYTES: u64 = 0x0101_0101_0101_0101;
++    const HI_BYTES: u64 = 0x8080_8080_8080_8080;
++    (x.wrapping_sub(LO_BYTES) & !x & HI_BYTES) != 0
++}
++
+ /// Writes into the 8 bytes at `to` each byte of `new` that differs from `was`'s, and where `other`
+ /// is given only those whose byte of `other` still is `was`'s: in one store where all 8 are, else
+ /// byte by byte. The bytes written.
+@@ -1530,22 +1753,45 @@ impl Runs {
+ /// # Safety
+ ///
+ /// `to` is 8 writable bytes, 8-aligned.
++#[inline]
+ unsafe fn store(to: *mut u8, new: u64, was: u64, other: Option<u64>) -> u64 {
+-    let (n, w) = (new.to_ne_bytes(), was.to_ne_bytes());
+-    let o = other.map(u64::to_ne_bytes);
+-    let writes = |j: usize| n[j] != w[j] && o.is_none_or(|o| o[j] == w[j]);
+-    if (0..8).all(&writes) {
+-        // SAFETY: the caller's.
+-        unsafe { to.cast::<u64>().write(new) };
+-        return 8;
+-    }
+-    let mut written = 0;
+-    for j in (0..8).filter(|&j| writes(j)) {
+-        // SAFETY: the caller's; `j` is below 8.
+-        unsafe { to.add(j).write(n[j]) };
+-        written += 1;
+-    }
+-    written
++    let diff = new ^ was;
++    match other {
++        None => {
++            if !has_zero_byte(diff) {
++                // SAFETY: the caller's.
++                unsafe { to.cast::<u64>().write(new) };
++                return 8;
++            }
++            let (n, w) = (new.to_ne_bytes(), was.to_ne_bytes());
++            let mut written = 0;
++            for j in 0..8 {
++                if n[j] != w[j] {
++                    // SAFETY: the caller's; `j` is below 8.
++                    unsafe { to.add(j).write(n[j]) };
++                    written += 1;
++                }
++            }
++            written
++        }
++        Some(other) => {
++            if other == was && !has_zero_byte(diff) {
++                // SAFETY: the caller's.
++                unsafe { to.cast::<u64>().write(new) };
++                return 8;
++            }
++            let (n, w, o) = (new.to_ne_bytes(), was.to_ne_bytes(), other.to_ne_bytes());
++            let mut written = 0;
++            for j in 0..8 {
++                if n[j] != w[j] && o[j] == w[j] {
++                    // SAFETY: the caller's; `j` is below 8.
++                    unsafe { to.add(j).write(n[j]) };
++                    written += 1;
++                }
++            }
++            written
++        }
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -2231,15 +2477,57 @@ mod tests {
+             runs.add(chunk);
+         }
+         runs.add_run(4..7);
+-        assert_eq!((runs.runs.clone(), runs.whole.clone()), (vec![0..3, 4..7], None));
++        assert_eq!((runs.as_slice(), runs.whole.clone()), (&[0..3, 4..7][..], None));
+         for k in 0..MAX_RUNS - 2 {
+             runs.add(8 + 2 * k);
+         }
+-        assert_eq!((runs.runs.len(), runs.whole.clone()), (MAX_RUNS, None));
++        assert_eq!((runs.as_slice().len(), runs.whole.clone()), (MAX_RUNS, None));
+         let last = 8 + 2 * (MAX_RUNS - 2);
+         runs.add(last);
+         assert_eq!(runs.whole, Some(0..last + 1), "one run more than MAX_RUNS");
+         runs.add_run(last + 3..last + 5);
+         assert_eq!(runs.whole, Some(0..last + 5));
+     }
++
++    #[test]
++    fn swar_store_and_chunk_stripe_boundaries() {
++        assert!(!has_zero_byte(0x0101_0101_0101_0101));
++        assert!(!has_zero_byte(0x8080_8080_8080_8080));
++        assert!(!has_zero_byte(0xffff_ffff_ffff_ffff));
++        assert!(!has_zero_byte(0x0180_7f02_fffe_0304));
++        for shift in 0..8 {
++            let with_zero = 0xffff_ffff_ffff_ffff_u64 & !(0xff_u64 << (shift * 8));
++            assert!(has_zero_byte(with_zero), "zero byte at index {shift}");
++            let hi_with_zero = 0x8080_8080_8080_8080_u64 & !(0xff_u64 << (shift * 8));
++            assert!(has_zero_byte(hi_with_zero), "zero byte with high bits at {shift}");
++        }
++
++        // Exercise single-byte mutations across 128-byte NEON stripe boundaries in both directions.
++        let mut pages = chunks(1);
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).expect("pages");
++        // SAFETY: `pages` lives for the test.
++        let copied = Arc::new(unsafe { copy_of(home, CHUNK, Kind::Merges) }.expect("copy"));
++        for pos in [0, 1, 7, 8, 15, 16, 63, 64, 127, 128, 129, 255, 256, CHUNK - 2, CHUNK - 1] {
++            let peer = if pos == 0 { 1 } else { pos - 1 };
++            // SAFETY: within `CHUNK`.
++            unsafe {
++                home.as_ptr().add(pos).write(0x80);
++                copied.copy.as_ptr().add(peer).write(0x01);
++            }
++            assert_eq!(copied.copy_in(std::iter::once(0..1)), (1, CHUNK.to_u64()));
++            // SAFETY: within `CHUNK`.
++            unsafe {
++                assert_eq!(copied.copy.as_ptr().add(pos).read(), 0x80);
++                assert_eq!(copied.copy.as_ptr().add(peer).read(), 0x01);
++            }
++            assert_eq!(copied.merge_back(std::iter::once(0..1)), (1, CHUNK.to_u64()));
++            // SAFETY: within `CHUNK`.
++            unsafe {
++                assert_eq!(home.as_ptr().add(peer).read(), 0x01);
++                home.as_ptr().add(pos).write(0);
++                home.as_ptr().add(peer).write(0);
++            }
++            assert_eq!(copied.copy_in(std::iter::once(0..1)), (2, CHUNK.to_u64()));
++        }
++    }
+ }

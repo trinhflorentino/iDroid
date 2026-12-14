@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C3=ACnh?= <trinhnt.tech@gmail.com>
+Date: Mon, 14 Dec 2026 21:35:10 +0700
+Subject: [PATCH] Use <=15-byte Android thread names for control, ring0, queue,
+ and lane threads
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Linux truncates /proc/self/task/<tid>/comm to 15 bytes, causing reims-vgpu.graphics-control, reims-vgpu.graphics-ring0-*, reims-vgpu.graphics-queue-*, and reims-vgpu.graphics-lane-* to collide with the background shader compile pool (reims-vgpu.graphics-compile-*) under the shared prefix reims-vgpu.grap.
+
+On Android, name these frame-critical decoder threads rvg-control, rvg-ring0-<index>, rvg-queue-<low20hex>, and rvg-lane-<low20hex> so host thread placement and ADPF hint sessions can boost and pin them onto performance cores without boosting shader compilation workers, and register the short prefixes in pacing::ROLES's decoder role.
+
+Upstream-Status: Inappropriate [Android 15-byte comm limit for iDroid gpu-host placement]
+Signed-off-by: Trình <trinhnt.tech@gmail.com>
+---
+ crates/reims-vgpu-graphics/src/device.rs      | 24 ++++++++++++++++---
+ .../reims-vgpu-graphics/src/device/lanes.rs   | 11 ++++++++-
+ crates/reims-vgpu-vulkan/src/pacing.rs        |  8 +++++++
+ crates/reims-vgpu/src/graphics/decode/lane.rs |  6 ++++-
+ 4 files changed, 44 insertions(+), 5 deletions(-)
+
+diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
+index 281774ea9d94f782ac9b7e2fc4ee6fdf0673c678..f2a36ace423a55764a272e4fc3fa15f8c0b09f87 100644
+--- a/crates/reims-vgpu-graphics/src/device.rs
++++ b/crates/reims-vgpu-graphics/src/device.rs
+@@ -2232,8 +2232,12 @@ impl Device {
+         // A queue's service thread and completion poster reach the shared state weakly.
+         let _ = shared.weak_self.set(Arc::downgrade(&shared));
+         let control = Arc::clone(&shared);
++        #[cfg(target_os = "android")]
++        let control_name = "rvg-control".to_owned();
++        #[cfg(not(target_os = "android"))]
++        let control_name = "reims-vgpu.graphics-control".to_owned();
+         std::thread::Builder::new()
+-            .name("reims-vgpu.graphics-control".to_owned())
++            .name(control_name)
+             .spawn(move || {
+                 crate::threads::started();
+                 control.control_thread();
+@@ -3128,6 +3132,20 @@ fn is_command_buffer(r#type: u32) -> bool {
+     r#type == RGFX_CMD_COMMAND_BUFFER || r#type == RGFX_CMD_COMMAND_BUFFER_IN_REGION
+ }
+ 
++/// The name of a queue's service thread. On Android, keep it within Linux's 15-byte `comm` limit
++/// so host thread placement and ADPF hints can distinguish queue threads from the background
++/// shader compile pool (`reims-vgpu.graphics-compile-*`).
++fn queue_thread_name(obj_id: u64) -> String {
++    #[cfg(target_os = "android")]
++    {
++        format!("rvg-queue-{:x}", obj_id & 0xfffff)
++    }
++    #[cfg(not(target_os = "android"))]
++    {
++        format!("reims-vgpu.graphics-queue-{obj_id:#x}")
++    }
++}
++
+ /// When a record handed over behind others starts to wait for room: now where `queue`'s ring is in
+ /// a full spell, so it counts among the posts that waited ([`RingDegradation::QueuePostWaited`]),
+ /// else 0.
+@@ -3469,7 +3487,7 @@ impl Shared {
+             }
+             let service = Arc::clone(&queue);
+             std::thread::Builder::new()
+-                .name(format!("reims-vgpu.graphics-queue-{:#x}", q.obj_id))
++                .name(queue_thread_name(q.obj_id))
+                 .spawn(move || me.queue_service_restored(&service))
+                 .map_err(|_| "failed to spawn restored queue thread")?;
+             self.route(&queue);
+@@ -5427,7 +5445,7 @@ impl Shared {
+         }
+         let service = Arc::clone(&queue);
+         let started = std::thread::Builder::new()
+-            .name(format!("reims-vgpu.graphics-queue-{:#x}", q.obj_id))
++            .name(queue_thread_name(q.obj_id))
+             .spawn(move || {
+                 crate::threads::started();
+                 me.queue_service(&service);
+diff --git a/crates/reims-vgpu-graphics/src/device/lanes.rs b/crates/reims-vgpu-graphics/src/device/lanes.rs
+index 40d08dcac5e9b1495a595aedb144f97d47e93a9c..e9cee4cf0225e5d677f091fa39902f57821b362f 100644
+--- a/crates/reims-vgpu-graphics/src/device/lanes.rs
++++ b/crates/reims-vgpu-graphics/src/device/lanes.rs
+@@ -150,8 +150,17 @@ use crate::ring::Message;
+ use crate::wire::*;
+ 
+ /// The name of ring 0's thread `index` (the module doc, "Threads").
++/// On Android, keep it within Linux's 15-byte `comm` limit so host thread placement and ADPF
++/// hints can distinguish ring-0 workers from the background shader compile pool.
+ pub(super) fn thread_name(index: usize) -> String {
+-    format!("reims-vgpu.graphics-ring0-{index}")
++    #[cfg(target_os = "android")]
++    {
++        format!("rvg-ring0-{index}")
++    }
++    #[cfg(not(target_os = "android"))]
++    {
++        format!("reims-vgpu.graphics-ring0-{index}")
++    }
+ }
+ 
+ /// Which lane.
+diff --git a/crates/reims-vgpu-vulkan/src/pacing.rs b/crates/reims-vgpu-vulkan/src/pacing.rs
+index cf7f137f8c86cc30c915bec3c1fa60742a05c396..932597f207c07fe7aeeb432dc89235fef15260e6 100644
+--- a/crates/reims-vgpu-vulkan/src/pacing.rs
++++ b/crates/reims-vgpu-vulkan/src/pacing.rs
+@@ -92,6 +92,10 @@ pub const ROLES: [(&str, &[&str]); 4] = [
+             "reims-vgpu.graphics-block-",
+             "reims-vgpu.graphics-queue-",
+             "reims-vgpu.graphics-lane-",
++            "rvg-control",
++            "rvg-ring0-",
++            "rvg-queue-",
++            "rvg-lane-",
+         ],
+     ),
+     ("completion", &["m2v-complete", "reims-vgpu.rt-handed-on"]),
+@@ -768,6 +772,10 @@ mod tests {
+         }
+         assert_eq!(group("CPU /KVM"), Group::Rest);
+         assert_eq!(group("reims-vgpu.graphics-ring0-2"), Group::Role(0));
++        for short in ["rvg-control", "rvg-ring0-0", "rvg-queue-10001", "rvg-lane-10001"] {
++            assert_eq!(group(short), Group::Role(0), "{short}");
++            assert!(short.len() <= LINUX_NAME_BYTES, "{short}");
++        }
+         assert_eq!(group("m2v-complete"), Group::Role(1));
+         assert_eq!(group("reims-vgpu.wind"), Group::Role(2));
+         assert_eq!(group("reims-vgpu.graphics-video-land"), Group::Role(3));
+diff --git a/crates/reims-vgpu/src/graphics/decode/lane.rs b/crates/reims-vgpu/src/graphics/decode/lane.rs
+index 02d83016e430b42dfdaac057b1871658314b0654..4fec1ad832da3dea95bb890f00ce8b87c57c6937 100644
+--- a/crates/reims-vgpu/src/graphics/decode/lane.rs
++++ b/crates/reims-vgpu/src/graphics/decode/lane.rs
+@@ -446,8 +446,12 @@ impl Lane {
+             }
+             drop(state);
+             let lane = Arc::clone(self);
++            #[cfg(target_os = "android")]
++            let lane_name = format!("rvg-lane-{:x}", self.queue & 0xfffff);
++            #[cfg(not(target_os = "android"))]
++            let lane_name = format!("reims-vgpu.graphics-lane-{:#x}", self.queue);
+             let spawned = std::thread::Builder::new()
+-                .name(format!("reims-vgpu.graphics-lane-{:#x}", self.queue))
++                .name(lane_name)
+                 .spawn(move || {
+                     reims_vgpu_vulkan::pacing::name_this_thread();
+                     lane.serve()
