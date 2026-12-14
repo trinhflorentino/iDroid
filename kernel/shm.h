@@ -14,6 +14,8 @@ namespace idroid::shm {
 
 // Maps the arena (call once, in the first process).
 void init();
+// Invalidates cached per-thread host TIDs in a forked child (also wired via pthread_atfork).
+void reset_tid_after_fork();
 
 // Allocation from the arena (zeroed). Thread- and process-safe.
 void* alloc(size_t size);

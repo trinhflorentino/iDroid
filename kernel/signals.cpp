@@ -1288,7 +1288,6 @@ void probe_add(uint64_t addr, int hits, int reg, int64_t off, int64_t off2) {
   if (g_nprobes < 64) g_probes[g_nprobes++] = {addr, 0, 0, hits, false, false, reg, off, off2};
 }
 
-bool g_probes_on = false;
 std::atomic<uint32_t> g_probe_traps{0};
 uint32_t g_probe_after = 2000;  // --probe-after N: arm at the program's Nth trap
 extern int g_npokes;
@@ -1298,8 +1297,8 @@ void probes_enable(bool on) {
   g_probe_traps = 0;  // counted from this program's start
 }
 bool probes_configured() { return g_nprobes > 0 || g_npokes > 0; }
-void probe_tick() {
-  if (g_probes_on && (g_nprobes || g_npokes) && g_probe_traps.fetch_add(1) == g_probe_after) probes_arm();
+void probe_tick_slow() {
+  if ((g_nprobes || g_npokes) && g_probe_traps.fetch_add(1) == g_probe_after) probes_arm();
 }
 
 // --poke ADDR=INSN: an instruction written over guest code (experiments before a patch

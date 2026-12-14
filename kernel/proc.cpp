@@ -66,7 +66,10 @@ pid_t fork_guest() {
   trap::necp_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
-  if (child == 0) path::fork_child();
+  if (child == 0) {
+    shm::reset_tid_after_fork();
+    path::fork_child();
+  }
   trap::necp_after_fork();
   fileport::after_fork(child == 0);
   hostlink::wifi_after_fork(child == 0);
@@ -446,9 +449,8 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 // is gone, and libdispatch ends on a breakpoint of its own then, so that the log showed that crash
 // in place of the process's own end, or the parent was told of a signal for an exit. On XNU none
 // of them gets back to its program once exit() has begun.
-static std::atomic<int> g_ending{0};
-
-void stay_if_ending() {
+// Slow path of stay_if_ending() once g_ending becomes non-zero (process exit in progress).
+void stay_if_ending_slow() {
   const int by = g_ending.load(std::memory_order_acquire);
   if (by == 0 || by == gettid()) return;
   while (true) pause();  // (until the host ends the process)

@@ -146,7 +146,11 @@ void poke_add(uint64_t addr, uint32_t insn);
 void probes_enable(bool on);
 bool probes_configured();
 extern uint32_t g_probe_after;
-void probe_tick();  // every trap: arms the probes at the program's 2000th
+inline bool g_probes_on = false;
+void probe_tick_slow();
+inline void probe_tick() {  // every trap: arms the probes at the program's 2000th
+  if (__builtin_expect(g_probes_on, 0)) probe_tick_slow();
+}
 void install_seccomp();
 
 }  // namespace idroid

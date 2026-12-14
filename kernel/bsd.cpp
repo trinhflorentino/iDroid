@@ -1871,7 +1871,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_getgid: return Sys::ok(proc::cred().rgid);
     case B_getegid: return Sys::ok(proc::cred().egid);
     case B_issetugid: return Sys::ok(0);
-    case B_thread_selfid: return Sys::ok(static_cast<uint64_t>(gettid()));
+    case B_thread_selfid:
+      return Sys::ok(c.th ? static_cast<uint64_t>(c.th->host_tid) : static_cast<uint64_t>(gettid()));
     case B_getentropy: return getrandom(gp<void>(a[0]), a[1], 0) < 0 ? Sys::fail(d::EIO_) : Sys::ok();
     case B_getitimer:
     case B_setitimer: {

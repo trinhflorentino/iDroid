@@ -139,14 +139,28 @@ int main() {
   failures += s->counter != static_cast<uint64_t>(kProcs) * kRounds;
 
   // 2. The owner is killed holding the lock; three lockers wait for it.
+  // First verify a forked child records its own tid (not the parent's cached tid).
+  {
+    shm::Hold parent_warm(s->lock);
+  }
   pid_t owner = fork();
   if (owner == 0) {
     s->lock.lock();
+    const uint32_t owner_word = s->lock.s_.load(std::memory_order_relaxed) & 0x3fffffffu;
+    if (owner_word != static_cast<uint32_t>(gettid())) {
+      s->held.store(2);
+      s->lock.unlock();
+      _exit(99);
+    }
     s->held.store(1);
     pause();
     _exit(0);
   }
   while (!s->held.load()) usleep(1000);
+  if (s->held.load() != 1) {
+    printf("forked lock owner tid: FAILED\n");
+    failures++;
+  }
   s->counter = 0;
   pid_t waiters[3];
   for (pid_t& w : waiters)
