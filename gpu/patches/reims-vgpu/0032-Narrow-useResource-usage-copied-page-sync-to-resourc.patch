@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C3=ACnh?= <trinhnt.tech@gmail.com>
+Date: Mon, 14 Dec 2026 21:37:07 +0700
+Subject: [PATCH] Narrow useResource:usage: copied-page sync to resource bounds
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Used::resource previously called Used::add(copied, !reads_alone), syncing every 4 KiB chunk of the backing Copied block even when useResource:usage: declared a sub-buffer or buffer-backed single-plane texture.
+
+Route Buffer declarations through Used::buffer_read / Used::buffer (which bound the sync to the buffer's offset..offset+length) and Texture declarations through Used::texture (which narrows single-plane buffer-backed textures while keeping whole-block fallback for multi-plane and heap textures). Escaped copies whose GPU address was taken remain whole-block synced via Used::escaped.
+
+Upstream-Status: Pending
+Signed-off-by: Trình <trinhnt.tech@gmail.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/copied.rs | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 394116026e36f2f3a39350a765054b760064aa00..7848d4aa123a8050b59e3e1cacefedcef18d106f 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -882,12 +882,19 @@ impl Used {
+ 
+     /// The command buffer declares `resource` for `usage` (`useResource:usage:`): its copy, where
+     /// it lies over one, in a use that can write it unless `usage` is reads alone
+-    /// (`MTLResourceUsageRead`, `Sample`).
++    /// (`MTLResourceUsageRead`, `Sample`), narrowed to the buffer's or texture's own bytes where
++    /// possible.
+     pub(super) fn resource(&self, resource: &ResourceRef<'_, RtPlatform>, usage: u64) {
+         let reads_alone = usage != 0 && usage & !(USAGE_READ | USAGE_SAMPLE) == 0;
+         match resource {
+-            ResourceRef::Buffer(buffer) => self.add(buffer.copied(), !reads_alone),
+-            ResourceRef::Texture(texture) => self.add(texture.copied(), !reads_alone),
++            ResourceRef::Buffer(buffer) => {
++                if reads_alone {
++                    self.buffer_read(buffer);
++                } else {
++                    self.buffer(buffer);
++                }
++            }
++            ResourceRef::Texture(texture) => self.texture(texture, !reads_alone),
+             ResourceRef::Icb(_) => {}
+         }
+     }

@@ -297,6 +297,7 @@ struct GpuPerf {
   // TID the kernel gives to another is not mistaken for the one that had it.
   std::unordered_map<int32_t, std::string> boosted_;
   std::chrono::steady_clock::time_point placed_at_{};  // under lock: the last full scan
+  std::atomic<uint64_t> next_scan_ns_{0};              // lock-free throttle for periodic rescans
 
   void init() {
     // Detect P-cores (all clusters faster than the lowest-frequency efficiency cluster).
@@ -373,12 +374,32 @@ struct GpuPerf {
   }
 
   // Each thread of this process whose work is a frame's: its window draw, its submissions and
-  // their completions, its service thread and its display relay. Never "reims-vgpu.grap": Linux
-  // truncates a thread's comm to 15 bytes, so the background shader compile pool
-  // ("reims-vgpu.graphics-compile-0..3") shares that prefix and is no part of a frame.
+  // their completions, its service thread, its display relay, its short-named Android decoder
+  // threads (`rvg-queue-*`, `rvg-lane-*`, `rvg-control`, `rvg-ring0-*`), and its completion
+  // hand-off thread (`reims-vgpu.rt-h`). Never "reims-vgpu.grap": Linux truncates a thread's comm
+  // to 15 bytes, so the background shader compile pool ("reims-vgpu.graphics-compile-0..3")
+  // keeps that prefix and is no part of a frame.
   // QueueCreate bursts call this often: a full scan waits 500 ms after the last (the first
   // always scans), and a thread it has placed is not placed again unless its TID now names
   // another thread.
+  static bool is_frame_comm(const char* comm) {
+    return strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
+           strncmp(comm, "m2v-complete", 12) == 0 || strncmp(comm, "gpu-service", 11) == 0 ||
+           strncmp(comm, "display-link", 12) == 0 || strncmp(comm, "rvg-queue-", 10) == 0 ||
+           strncmp(comm, "rvg-lane-", 9) == 0 || strncmp(comm, "rvg-control", 11) == 0 ||
+           strncmp(comm, "rvg-ring0-", 10) == 0 || strncmp(comm, "reims-vgpu.rt-h", 15) == 0;
+  }
+
+  // Periodic lock-free-throttled rescan from the present path so lazily spawned decoder lanes
+  // and completion hand-off threads are boosted and pinned without taking `lock` per frame.
+  void maybe_apply_placement(uint64_t now_ns) {
+    constexpr uint64_t kPeriodicScanNs = 2000000000ull;
+    uint64_t next = next_scan_ns_.load(std::memory_order_relaxed);
+    if (now_ns < next) return;
+    if (next_scan_ns_.compare_exchange_strong(next, now_ns + kPeriodicScanNs, std::memory_order_relaxed))
+      apply_placement();
+  }
+
   void apply_placement() {
     std::lock_guard<std::mutex> hold(lock);
     const auto now = std::chrono::steady_clock::now();
@@ -399,9 +420,7 @@ struct GpuPerf {
         ssize_t n = read(fd, comm, sizeof comm - 1);
         close(fd);
         if (n <= 0) continue;
-        if (strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "m2v-submit", 10) == 0 ||
-            strncmp(comm, "m2v-complete", 12) == 0 || strncmp(comm, "gpu-service", 11) == 0 ||
-            strncmp(comm, "display-link", 12) == 0) {
+        if (is_frame_comm(comm)) {
           auto it = boosted_.find(tid);
           if (it != boosted_.end() && it->second == comm) continue;
           if (boost_tid(tid, -8, true)) boosted_[tid] = comm;
@@ -965,12 +984,18 @@ class Host {
             say("a broken record on the control completion ring (type %u, size %u)", h.type, h.size);
             abort();
           }
-          std::vector<uint8_t> bytes(h.size);
-          memcpy(bytes.data(), const_cast<uint8_t*>(rec), h.size);
+          uint8_t stack_buf[kLifecycleReplyMax];
+          std::vector<uint8_t> heap_buf;
+          uint8_t* payload = stack_buf;
+          if (h.size > sizeof stack_buf) {
+            heap_buf.resize(h.size);
+            payload = heap_buf.data();
+          }
+          memcpy(payload, const_cast<uint8_t*>(rec), h.size);
           consumed_ += h.size;
           store64(ring0_complete() + kConsumer, consumed_);
           if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
-          memcpy(&h, bytes.data(), sizeof h);
+          memcpy(&h, payload, sizeof h);
           if (h.type == kPresentCopied) {
             std::lock_guard<std::mutex> hold(present_lock_);
             auto pending = copies_.find(h.seqno);
@@ -980,11 +1005,14 @@ class Host {
             }
             continue;
           }
-          if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, status_of(bytes))) continue;
+          if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, status_of(payload, h.size))) continue;
           std::lock_guard<std::mutex> hold(lock_);
           auto it = waiters_.find(h.seqno);
           if (it != waiters_.end() && it->second.type == h.type) {
-            it->second.reply = std::move(bytes);
+            if (!heap_buf.empty())
+              it->second.reply = std::move(heap_buf);
+            else
+              it->second.reply.assign(payload, payload + h.size);
             it->second.done = true;
             replies_changed_.notify_all();
           }
@@ -1056,26 +1084,26 @@ class Host {
     }
   }
 
-  // Posts `message` (its header's type set) on the control ring as the kext's postLifecycle
-  // does, stamping its size and seqno, and waits for its answer of `reply_type` where that is
-  // not 0: until it comes, or `gone` says the asker has (kIOReturnAborted; the message is
-  // posted all the same).
+  // Posts `msg_size` bytes at `msg_data` (its header's type set) directly onto the control ring
+  // without an intermediate heap copy, stamping its size and seqno, and waits for its answer of
+  // `reply_type` where that is not 0: until it comes, or `gone` says the asker has
+  // (kIOReturnAborted; the message is posted all the same).
   template <typename Gone>
-  int32_t post(std::vector<uint8_t> message, uint32_t reply_type, std::vector<uint8_t>* reply,
-               uint64_t* out_seqno, Gone gone) {
+  int32_t post_bytes(const void* msg_data, size_t msg_size, uint32_t reply_type, std::vector<uint8_t>* reply,
+                     uint64_t* out_seqno, Gone gone) {
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
+    const uint8_t* src = static_cast<const uint8_t*>(msg_data);
     uint64_t seqno;
     {
       std::lock_guard<std::mutex> posting(post_lock_);
       RgfxMsgHeader h = {};
-      memcpy(&h, message.data(), sizeof h);
-      h.size = static_cast<uint32_t>(message.size());
+      memcpy(&h, src, sizeof h);
+      h.size = static_cast<uint32_t>(msg_size);
       h.seqno = seqno = ++seqno_;
-      memcpy(message.data(), &h, sizeof h);
       const uint64_t left = data - produced_ % data;
-      const uint64_t pad = left < message.size() ? left : 0;
+      const uint64_t pad = left < msg_size ? left : 0;
       // Room for it: the host takes the ring as it is rung.
-      for (int spins = 0; data - (produced_ - load64(ring0_submit() + kConsumer)) < pad + message.size();
+      for (int spins = 0; data - (produced_ - load64(ring0_submit() + kConsumer)) < pad + msg_size;
            spins++) {
         if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
         std::this_thread::sleep_for(std::chrono::microseconds(spins < 100 ? 50 : 1000));
@@ -1086,9 +1114,10 @@ class Host {
                sizeof words);
         produced_ += pad;
       }
-      memcpy(const_cast<uint8_t*>(ring0_submit() + RGFX_RING_HEADER_SIZE + produced_ % data),
-             message.data(), message.size());
-      produced_ += message.size();
+      uint8_t* dst = const_cast<uint8_t*>(ring0_submit() + RGFX_RING_HEADER_SIZE + produced_ % data);
+      memcpy(dst, &h, sizeof h);
+      if (msg_size > sizeof h) memcpy(dst + sizeof h, src + sizeof h, msg_size - sizeof h);
+      produced_ += msg_size;
       if (reply_type != 0) {
         std::lock_guard<std::mutex> hold(lock_);
         waiters_[seqno] = Waiter{reply_type, {}, false, h.type};
@@ -1116,8 +1145,13 @@ class Host {
     waiters_.erase(seqno);
     return r;
   }
-  int32_t post(std::vector<uint8_t> message, uint32_t reply_type = 0, std::vector<uint8_t>* reply = nullptr) {
-    return post(std::move(message), reply_type, reply, nullptr, [] { return false; });
+  template <typename Gone>
+  int32_t post(const std::vector<uint8_t>& message, uint32_t reply_type, std::vector<uint8_t>* reply,
+               uint64_t* out_seqno, Gone gone) {
+    return post_bytes(message.data(), message.size(), reply_type, reply, out_seqno, gone);
+  }
+  int32_t post(const std::vector<uint8_t>& message, uint32_t reply_type = 0, std::vector<uint8_t>* reply = nullptr) {
+    return post_bytes(message.data(), message.size(), reply_type, reply, nullptr, [] { return false; });
   }
 
   // Posts `count` whole messages lying back to back at `messages`, each header's type and size
@@ -1218,11 +1252,15 @@ class Host {
         name.empty() ? "(unnamed)" : name.c_str(), status, n == 64 ? " (no more of these this run)" : "");
   }
 
-  static uint32_t status_of(const std::vector<uint8_t>& reply) {
+  static uint32_t status_of(const uint8_t* data, size_t size) {
     RgfxComplete complete = {};
-    if (reply.size() < sizeof complete) return RGFX_STATUS_INVALID_ARGUMENT;
-    memcpy(&complete, reply.data(), sizeof complete);
+    if (size < sizeof complete) return RGFX_STATUS_INVALID_ARGUMENT;
+    memcpy(&complete, data, sizeof complete);
     return complete.status;
+  }
+
+  static uint32_t status_of(const std::vector<uint8_t>& reply) {
+    return status_of(reply.data(), reply.size());
   }
 
   // ---- clients -----------------------------------------------------------------------------
@@ -1789,7 +1827,7 @@ class Host {
           if (texture.desc.usage == kShaderRead)
             wait_for_surface_writers(c.context, texture.iosurface_id);
         }
-        int32_t r = post(std::vector<uint8_t>(struct_in, struct_in + size), reply_type, &reply, &seqno, gone);
+        int32_t r = post_bytes(struct_in, size, reply_type, &reply, &seqno, gone);
         bool closed_since;
         {
           std::lock_guard<std::mutex> hold(lock_);
@@ -1801,7 +1839,7 @@ class Host {
           RgfxObjectDestroy destroy = {};
           destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
           destroy.obj_id = obj_id;
-          post(bytes_of(destroy));
+          post_bytes(&destroy, sizeof destroy, 0, nullptr, nullptr, [] { return false; });
         }
         // Only the device's own refusal: the reflection's status, not a transport error or an
         // asker that went away.
@@ -1860,46 +1898,66 @@ class Host {
           return obj_id;
         };
         uint32_t count = 0;
+        bool has_destroy = false;
         for (uint64_t at = 0; at < size; count++) {
           if (size - at < sizeof(RgfxMsgHeader) + sizeof(uint64_t)) return kIOReturnBadArgument;
           const RgfxMsgHeader h = header_at(at);
           if (h.size == 0 || h.size != rgfxSubmitBatchSize(h.type) || h.size > size - at)
             return kIOReturnBadArgument;
           if ((obj_at(at) >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context) return kIOReturnBadArgument;
+          if (rgfxSubmitRoutesQueueDestroy(h.type)) has_destroy = true;
           at += h.size;
         }
         if (g_trace)
           for (uint64_t at = 0; at < size; at += header_at(at).size) note_texture(struct_in + at, header_at(at).size);
-        auto queue_listed = [&](uint64_t obj_id) {
-          std::lock_guard<std::mutex> hold(lock_);
-          return std::any_of(c.queues.begin(), c.queues.end(),
-                             [&](const Queue& q) { return q.create.obj_id == obj_id; });
-        };
-        // In their order: the runs between the client's queues' destroys under one hold of the
-        // ring each, and each queue's destroy routed as Submit routes it.
-        uint64_t from_at = 0, at = 0;
-        for (uint32_t i = 0, from = 0; i <= count; i++) {
-          if (i < count && !(rgfxSubmitRoutesQueueDestroy(header_at(at).type) && queue_listed(obj_at(at)))) {
-            at += header_at(at).size;
-            continue;
+        if (!has_destroy) {
+          post_run(struct_in, count);
+        } else {
+          // Snapshot this client's tracked queue ids once under lock_ instead of acquiring lock_
+          // for every RGFX_CMD_OBJECT_DESTROY in the batch.
+          std::array<uint64_t, 16> stack_queues{};
+          size_t n_stack_queues = 0;
+          std::vector<uint64_t> extra_queues;
+          {
+            std::lock_guard<std::mutex> hold(lock_);
+            for (const Queue& q : c.queues) {
+              if (n_stack_queues < stack_queues.size())
+                stack_queues[n_stack_queues++] = q.create.obj_id;
+              else
+                extra_queues.push_back(q.create.obj_id);
+            }
           }
-          if (i > from) post_run(struct_in + from_at, i - from);
-          if (i < count) {
-            if (!destroy_queue_if_tracked(c, obj_at(at))) post_run(struct_in + at, 1);
-            at += header_at(at).size;
+          auto queue_listed = [&](uint64_t obj_id) {
+            for (size_t k = 0; k < n_stack_queues; ++k)
+              if (stack_queues[k] == obj_id) return true;
+            return std::find(extra_queues.begin(), extra_queues.end(), obj_id) != extra_queues.end();
+          };
+          // In their order: the runs between the client's queues' destroys under one hold of the
+          // ring each, and each queue's destroy routed as Submit routes it.
+          uint64_t from_at = 0, at = 0;
+          for (uint32_t i = 0, from = 0; i <= count; i++) {
+            if (i < count && !(rgfxSubmitRoutesQueueDestroy(header_at(at).type) && queue_listed(obj_at(at)))) {
+              at += header_at(at).size;
+              continue;
+            }
+            if (i > from) post_run(struct_in + from_at, i - from);
+            if (i < count) {
+              if (!destroy_queue_if_tracked(c, obj_at(at))) post_run(struct_in + at, 1);
+              at += header_at(at).size;
+            }
+            from = i + 1;
+            from_at = at;
           }
-          from = i + 1;
-          from_at = at;
         }
         // The creates posted for a context that closed since: destroyed behind them.
         if (c.closed.load()) {
-          at = 0;
+          uint64_t at = 0;
           for (uint32_t i = 0; i < count; i++) {
             if (rgfxSubmitDestroysBehind(header_at(at).type, true, false, true)) {
               RgfxObjectDestroy destroy = {};
               destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
               destroy.obj_id = obj_at(at);
-              post(bytes_of(destroy));
+              post_bytes(&destroy, sizeof destroy, 0, nullptr, nullptr, [] { return false; });
             }
             at += header_at(at).size;
           }
@@ -1992,11 +2050,17 @@ class Host {
       case kRgfxAccelMethodSurfaceRetire: {
         if (n_in != 2) return kIOReturnBadArgument;
         std::lock_guard<std::mutex> hold(surface_lock_);
-        for (auto& [id, b] : surfaces_)
-          b.writes.erase(std::remove_if(b.writes.begin(), b.writes.end(),
-                                        [&](const auto& w) { return w.first == in[0] && w.second <= in[1]; }),
-                         b.writes.end());
-        surface_changed_.notify_all();
+        bool retired = false;
+        for (auto& [id, b] : surfaces_) {
+          if (b.writes.empty()) continue;
+          auto end = std::remove_if(b.writes.begin(), b.writes.end(),
+                                    [&](const auto& w) { return w.first == in[0] && w.second <= in[1]; });
+          if (end != b.writes.end()) {
+            b.writes.erase(end, b.writes.end());
+            retired = true;
+          }
+        }
+        if (retired) surface_changed_.notify_all();
         return kIOReturnSuccess;
       }
       default:
@@ -3091,11 +3155,11 @@ class Host {
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
     hold.unlock();
-    if (drawn && since_ns && period_ns && g_frame_hint) {
-      struct timespec ts;
-      clock_gettime(CLOCK_MONOTONIC, &ts);
-      const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
-      if (now > since_ns) frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns));
+    if (drawn) {
+      const uint64_t now = record_now_ns();
+      perf_.maybe_apply_placement(now);
+      if (since_ns && period_ns && g_frame_hint && now > since_ns)
+        frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns));
     }
     return kIOReturnSuccess;
   }
@@ -3134,10 +3198,8 @@ class Host {
         message.gen.cpu_gen = it->second.cpu_gen;
       }
     }
-    std::vector<uint8_t> bytes(cached ? sizeof message : sizeof message.show);
-    memcpy(bytes.data(), &message, bytes.size());
     uint64_t seqno = 0;
-    post(std::move(bytes), 0, nullptr, &seqno, [] { return false; });
+    post_bytes(&message, cached ? sizeof message : sizeof message.show, 0, nullptr, &seqno, [] { return false; });
     presents_[seqno] = surface;
     shown_surface_ = surface;
     shown_seqno_ = seqno;

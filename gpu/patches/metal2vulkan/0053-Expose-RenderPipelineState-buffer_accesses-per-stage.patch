@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C3=ACnh?= <trinhnt.tech@gmail.com>
+Date: Mon, 14 Dec 2026 20:49:36 +0700
+Subject: [PATCH] Expose RenderPipelineState::buffer_accesses per stage
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Mirror RenderPipelineState::texture_accesses and ComputePipelineState::buffer_accesses by returning each stage's shader buffer slot accesses from draws.buffers, so consumers syncing host-copied buffers can distinguish read-only vertex/fragment buffer bindings from shader-writable slots.
+
+Upstream-Status: Pending
+Signed-off-by: Trình <trinhnt.tech@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/render.rs | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index b082a777beefc01af2771dda6e4cab9af9b69ce5..2232f8bb5f9643d3debf1f0c0b7a5163764dea88 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3448,6 +3448,26 @@ impl RenderPipelineState {
+             .collect()
+     }
+ 
++    /// No Metal counterpart as such: each buffer slot `stage`'s function uses
++    /// ([`Stage::Vertex`], [`Stage::Fragment`], or a mesh state's [`Stage::Object`] and
++    /// [`Stage::Mesh`]; none for another stage), by index, ascending, with the access a draw of
++    /// the state marks in its encoder's hazards for the buffer bound there, read from the same
++    /// interface as [`ComputePipelineState::buffer_accesses`](crate::ComputePipelineState::buffer_accesses):
++    /// what the function's operations do, not the argument's declaration.
++    pub fn buffer_accesses(&self, stage: Stage) -> Vec<(u32, BindingAccess)> {
++        let table = match stage {
++            Stage::Vertex => VERTEX,
++            Stage::Fragment => FRAGMENT,
++            Stage::Object => OBJECT,
++            Stage::Mesh => MESH,
++            _ => return Vec::new(),
++        };
++        (self.inner.compiled.draws.buffers.iter())
++            .filter(|&&(at, _, _)| at == table)
++            .map(|&(_, slot, access)| (slot, access.binding()))
++            .collect()
++    }
++
+     /// `imageblockSampleLength`: the bytes of one sample of the state's imageblock, its color
+     /// attachments' texels as Metal packs them, each set format's in index order at its
+     /// component's alignment, depth and stencil excluded
