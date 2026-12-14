@@ -124,7 +124,23 @@ idroid_fast_svc_entry:
     ldr  x16, [x16, :lo12:g_fast_time_boot_cnt]
     sub  x0, x0, x16
     sub  w15, w15, #1
-    cbz  w15, .Lfast_time_add_base
+    cbz  w15, .Lfast_time_add_base       // mode 1: 24 MHz (1:1)
+    sub  w15, w15, #1
+    cbz  w15, .Lfast_time_192            // mode 2: 19.2 MHz (5/4)
+    adrp x16, g_fast_time_mult
+    ldr  x16, [x16, :lo12:g_fast_time_mult]
+    sub  w15, w15, #1
+    cbz  w15, .Lfast_time_mulh           // mode 3: umulh (host_rate > 24 MHz, e.g. Exynos 26 MHz)
+    // mode 4: host_rate < 24 MHz (e.g. 13 MHz): x0 = x0 * quot + umulh(x0, mult)
+    umulh x16, x0, x16
+    adrp x15, g_fast_time_quot
+    ldr  x15, [x15, :lo12:g_fast_time_quot]
+    madd x0, x0, x15, x16
+    b    .Lfast_time_add_base
+.Lfast_time_mulh:
+    umulh x0, x0, x16
+    b    .Lfast_time_add_base
+.Lfast_time_192:
     add  x0, x0, x0, lsr #2
 .Lfast_time_add_base:
     movz x15, #0x3600
