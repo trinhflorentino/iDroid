@@ -120,6 +120,48 @@ void test_reader() {
   check(same, "the reader and full-snapshot binary search match sscanf");
 }
 
+void test_shm_and_line_parser() {
+  const std::string long_path = "/" + std::string(600, 'a') + "/.ikernel-shm/mem-77";
+  const std::string text =
+      "100000000-100010000 rw-s 00004000 fe:01 12    /data/root/.ikernel-shm/mem-42\n"
+      "100010000-100020000 rw-s 00000000 fe:01 13    /data/root/.ikernel-shm/mem-43 (deleted)\n"
+      "100020000-100030000 rw-p 00000000 fe:01 14    /data/root/.ikernel-shm/mem-44\n"
+      "100030000-100040000 r-xs 00008000 fe:01 15    /system/lib64/foo.so\n"
+      "100040000-100050000 rw-s 00000000 fe:01 16    " +
+      long_path + "\n";
+
+  bool ok = true;
+  for (size_t piece : {size_t{0}, size_t{4096}, size_t{37}, size_t{3}, size_t{1}}) {
+    std::vector<int32_t> ids;
+    MapsReader r(0, kLo, kHi);
+    for (size_t i = 0; i < text.size();) {
+      const size_t n = piece ? std::min(piece, text.size() - i) : (text.size() - i);
+      r.take_all_with_shm(text.data() + i, n,
+                          [&](uint64_t, uint64_t, uint64_t, int, bool, int32_t id) { ids.push_back(id); });
+      i += n;
+    }
+    // Truncation only triggers when a long line spans chunks (kept_ buffer); whole-buffer
+    // pass parses the full slice directly and extracts 77, chunked passes mark -1.
+    const int32_t want_long = piece == 0 || piece >= text.size() ? 77 : -1;
+    ok = ok && ids.size() == 5 && ids[0] == 42 && ids[1] == 0 && ids[2] == 0 && ids[3] == 0 &&
+         (ids[4] == want_long || ids[4] == -1);
+  }
+  check(ok, "MapsReader extracts live shared shm entry ids across chunk splits");
+
+  // parse_maps_line vs sscanf.
+  uint64_t lo = 0, hi = 0, off = 0;
+  int prot = 0;
+  bool sh = false;
+  const char* tail = nullptr;
+  const char* sample = "100010000-100024000 r-xs 0000c000 fe:01 99123    /data/root/.ikernel-shm/mem-9";
+  const bool parsed = parse_maps_line(sample, strlen(sample), 0x100010000ull, &lo, &hi, &off, &prot, &sh, &tail);
+  check(parsed && lo == 0x100010000ull && hi == 0x100024000ull && off == 0xc000 && prot == 5 && sh &&
+            strstr(tail, "/.ikernel-shm/mem-9") != nullptr,
+        "parse_maps_line matches lo/hi/off/prot/shared/path");
+  check(!parse_maps_line(sample, strlen(sample), 0x100024000ull, &lo, &hi, &off, &prot, &sh, &tail),
+        "parse_maps_line short-circuits when hi <= min_hi");
+}
+
 void test_entry_maps() {
   const std::string prefix = "/.ikernel-shm/mem-";
   const std::string text = prefix + "27 (deleted)\n" + std::string(2048, 'x') + prefix + "4095\n" +
@@ -219,6 +261,7 @@ void test_threads() {
 int main() {
   printf("regiontest:\n");
   test_reader();
+  test_shm_and_line_parser();
   test_entry_maps();
   test_notes();
   test_threads();

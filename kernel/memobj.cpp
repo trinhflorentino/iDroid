@@ -572,16 +572,14 @@ void visit_maps(uint64_t addr, Visit visit) {
   ssize_t got;
   auto parse_line = [&]() {
     g_maps_line[ll] = 0;
+    const size_t len = ll;
     ll = 0;
-    unsigned long long lo = 0, hi = 0, off = 0;
-    char perms[8] = {};
-    int pos = 0;
-    if (sscanf(g_maps_line, "%llx-%llx %7s %llx %*s %*s%n", &lo, &hi, perms, &off, &pos) < 4)
-      return;
-    if (hi <= addr) return;
-    int prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) |
-               (perms[2] == 'x' ? PROT_EXEC : 0);
-    done = !visit(lo, hi, off, prot, perms[3] == 's', g_maps_line + pos);
+    uint64_t lo = 0, hi = 0, off = 0;
+    int prot = 0;
+    bool shared = false;
+    const char* path = nullptr;
+    if (!parse_maps_line(g_maps_line, len, addr, &lo, &hi, &off, &prot, &shared, &path)) return;
+    done = !visit(lo, hi, off, prot, shared, path);
   };
   while (!done && (got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0) {
     for (ssize_t i = 0; i < got && !done; ++i) {
@@ -974,10 +972,107 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
   return idx;
 }
 
+// Per-thread snapshot of non-PROT_NONE guest VMAs in [kGuestLo, guest_hi()), invalidated
+// via g_maps_gen whenever guest mappings change. Shared by mach_vm_region (host_region)
+// and make_entry() to avoid repeated /proc/self/maps open+read+parse scans.
+struct SnapRegion {
+  uint64_t lo, hi, offset;
+  int prot;
+  bool shared;
+  int32_t shm_entry_id;  // >0: live shared /.ikernel-shm/mem-<id>; 0: other; -1: truncated line
+};
+
+const std::vector<SnapRegion>* refresh_maps_snap() {
+  struct MapsSnap {
+    uint64_t gen = 0;
+    uint64_t ghi = 0;
+    pid_t pid = 0;
+    std::vector<SnapRegion> regs;
+  };
+  thread_local MapsSnap snap;
+
+  const uint64_t glo = vm::kGuestLo;
+  const uint64_t ghi = vm::guest_hi();
+  const uint64_t gen = g_maps_gen.load(std::memory_order_acquire);
+  const pid_t pid = getpid();
+
+  if (snap.gen != gen || snap.pid != pid || snap.ghi != ghi) {
+    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return nullptr;
+    snap.regs.clear();
+    MapsReader reader(0, glo, ghi);
+    bool done = false;
+    bool read_err = false;
+    while (!done) {
+      const ssize_t got = read(fd, g_maps_chunk, sizeof g_maps_chunk);
+      if (got < 0) {
+        if (errno == EINTR) continue;
+        read_err = true;
+        break;
+      }
+      if (got == 0) break;
+      done = reader.take_all_with_shm(
+          g_maps_chunk, static_cast<size_t>(got),
+          [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared, int32_t shm_id) {
+            snap.regs.push_back({lo, hi, off, prot, shared, shm_id});
+          });
+    }
+    close(fd);
+    if (read_err) {
+      snap.gen = 0;
+      snap.regs.clear();
+      return nullptr;
+    }
+    snap.gen = gen;
+    snap.ghi = ghi;
+    snap.pid = pid;
+  }
+  return &snap.regs;
+}
+
 // Fallback /proc/self/maps check for a shared mem-* mapping (e.g. after mach_vm_remap /
-// share_at, remote map realization, or LocalMap eviction).
+// share_at, remote map realization, or LocalMap eviction). Uses the cached VMA snapshot
+// first and only scans /proc/self/maps on a truncated line or PROT_NONE gap.
 int entry_backing_maps(uint64_t addr, uint64_t len, uint64_t* file_off_out) {
   const uint64_t end = addr + len;
+  if (const auto* regs = refresh_maps_snap()) {
+    uint64_t cursor = addr;
+    uint64_t base_off = 0;
+    int entry_id = -1;
+    bool need_fallback = false;
+    auto it = std::upper_bound(regs->begin(), regs->end(), addr,
+                               [](uint64_t a, const SnapRegion& r) { return a < r.hi; });
+    while (cursor < end) {
+      if (it == regs->end() || it->lo > cursor) {
+        if (!vm::is_free(cursor, vm::kPage)) need_fallback = true;
+        else entry_id = -1;
+        break;
+      }
+      if (it->shm_entry_id < 0) {
+        need_fallback = true;
+        break;
+      }
+      if (!it->shared || it->shm_entry_id <= 0) {
+        entry_id = -1;
+        break;
+      }
+      const uint64_t slice_off = it->offset + (cursor - it->lo);
+      if (entry_id < 0) {
+        entry_id = it->shm_entry_id;
+        base_off = slice_off;
+      } else if (it->shm_entry_id != entry_id || slice_off != base_off + (cursor - addr)) {
+        entry_id = -1;
+        break;
+      }
+      cursor = std::min(it->hi, end);
+      ++it;
+    }
+    if (!need_fallback) {
+      if (cursor < end || entry_id <= 0) return -1;
+      if (file_off_out) *file_off_out = base_off;
+      return entry_id;
+    }
+  }
   uint64_t cursor = addr;
   uint64_t base_off = 0;
   int entry_id = -1;
@@ -1021,56 +1116,13 @@ void init() { ensure_table(); }
 namespace {
 
 // The first mapping of the guest's that ends above `at`, from the host's map (the PROT_NONE
-// reservation counts as unmapped). Cached per thread and invalidated via g_maps_gen whenever
-// guest mappings change so full mach_vm_region walks run in O(N log N) instead of O(N^2).
+// reservation counts as unmapped).
 bool host_region(uint64_t at, Region* out) {
-  struct MapsSnap {
-    uint64_t gen = 0;
-    uint64_t ghi = 0;
-    pid_t pid = 0;
-    std::vector<Region> regs;
-  };
-  thread_local MapsSnap snap;
-
-  const uint64_t glo = vm::kGuestLo;
-  const uint64_t ghi = vm::guest_hi();
-  const uint64_t gen = g_maps_gen.load(std::memory_order_acquire);
-  const pid_t pid = getpid();
-
-  if (snap.gen != gen || snap.pid != pid || snap.ghi != ghi) {
-    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    snap.regs.clear();
-    MapsReader reader(0, glo, ghi);
-    bool done = false;
-    bool read_err = false;
-    while (!done) {
-      const ssize_t got = read(fd, g_maps_chunk, sizeof g_maps_chunk);
-      if (got < 0) {
-        if (errno == EINTR) continue;
-        read_err = true;
-        break;
-      }
-      if (got == 0) break;
-      done = reader.take_all(g_maps_chunk, static_cast<size_t>(got),
-                             [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared) {
-                               snap.regs.push_back({lo, hi, off, prot, shared});
-                             });
-    }
-    close(fd);
-    if (read_err) {
-      snap.gen = 0;
-      snap.regs.clear();
-      return false;
-    }
-    snap.gen = gen;
-    snap.ghi = ghi;
-    snap.pid = pid;
-  }
-
-  auto it = std::upper_bound(snap.regs.begin(), snap.regs.end(), at,
-                             [](uint64_t addr, const Region& r) { return addr < r.hi; });
-  if (it == snap.regs.end()) return false;
+  const auto* regs = refresh_maps_snap();
+  if (!regs) return false;
+  auto it = std::upper_bound(regs->begin(), regs->end(), at,
+                             [](uint64_t addr, const SnapRegion& r) { return addr < r.hi; });
+  if (it == regs->end()) return false;
   *out = {it->lo, it->hi, it->offset, logical_prot(it->lo, it->prot), it->shared};
   return true;
 }
@@ -1538,36 +1590,73 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       uint64_t cursor = addr;
       const uint64_t end = addr + len;
       bool covered = true;
-      visit_maps(addr, [&](uint64_t lo, uint64_t hi, uint64_t, int host_prot, bool, const char*) {
-        if (lo > cursor) {
-          covered = false;
-          return false;
+      bool snap_ok = false;
+      if (const auto* regs = refresh_maps_snap()) {
+        auto it = std::upper_bound(regs->begin(), regs->end(), addr,
+                                   [](uint64_t a, const SnapRegion& r) { return a < r.hi; });
+        bool hit_gap = false;
+        while (cursor < end) {
+          if (it == regs->end() || it->lo > cursor) {
+            hit_gap = true;
+            break;
+          }
+          const uint64_t s_hi = std::min(it->hi, end);
+          const int vprot = logical_prot(cursor, it->prot);
+          const bool is_exec = (vprot & PROT_EXEC) != 0;
+          const int sprot = is_exec ? (vprot | PROT_READ) : (PROT_READ | PROT_WRITE);
+          if (is_exec) {
+            any_exec_slice = true;
+            if (sprot & PROT_WRITE) need_exec_rw = true;
+          }
+          if (!slices.empty() && slices.back().hi == cursor && slices.back().prot == sprot) {
+            slices.back().hi = s_hi;
+          } else {
+            slices.push_back({cursor, s_hi, sprot});
+          }
+          cursor = s_hi;
+          ++it;
         }
-        if (hi <= cursor) return true;
-        const uint64_t s_hi = std::min(hi, end);
-        if (host_prot == PROT_NONE) {
-          for (uint64_t p = cursor; p < s_hi; p += vm::kPage) {
-            if (vm::is_free(p, vm::kPage)) {
-              covered = false;
-              return false;
+        if (!hit_gap && cursor == end) {
+          snap_ok = true;
+        } else {
+          slices.clear();
+          any_exec_slice = false;
+          need_exec_rw = false;
+          cursor = addr;
+        }
+      }
+      if (!snap_ok) {
+        visit_maps(addr, [&](uint64_t lo, uint64_t hi, uint64_t, int host_prot, bool, const char*) {
+          if (lo > cursor) {
+            covered = false;
+            return false;
+          }
+          if (hi <= cursor) return true;
+          const uint64_t s_hi = std::min(hi, end);
+          if (host_prot == PROT_NONE) {
+            for (uint64_t p = cursor; p < s_hi; p += vm::kPage) {
+              if (vm::is_free(p, vm::kPage)) {
+                covered = false;
+                return false;
+              }
             }
           }
-        }
-        const int vprot = logical_prot(cursor, host_prot);
-        const bool is_exec = (vprot & PROT_EXEC) != 0;
-        const int sprot = is_exec ? (vprot | PROT_READ) : (PROT_READ | PROT_WRITE);
-        if (is_exec) {
-          any_exec_slice = true;
-          if (sprot & PROT_WRITE) need_exec_rw = true;
-        }
-        if (!slices.empty() && slices.back().hi == cursor && slices.back().prot == sprot) {
-          slices.back().hi = s_hi;
-        } else {
-          slices.push_back({cursor, s_hi, sprot});
-        }
-        cursor = s_hi;
-        return cursor < end;
-      });
+          const int vprot = logical_prot(cursor, host_prot);
+          const bool is_exec = (vprot & PROT_EXEC) != 0;
+          const int sprot = is_exec ? (vprot | PROT_READ) : (PROT_READ | PROT_WRITE);
+          if (is_exec) {
+            any_exec_slice = true;
+            if (sprot & PROT_WRITE) need_exec_rw = true;
+          }
+          if (!slices.empty() && slices.back().hi == cursor && slices.back().prot == sprot) {
+            slices.back().hi = s_hi;
+          } else {
+            slices.push_back({cursor, s_hi, sprot});
+          }
+          cursor = s_hi;
+          return cursor < end;
+        });
+      }
       if (!covered || cursor < end || slices.empty()) {
         close(fd);
         port_gone(static_cast<uint64_t>(idx));
@@ -1608,16 +1697,32 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       }
     }
 
-    MapInfo src_mi{};
-    const bool have_src_mi = want_copy && map_info(addr, &src_mi) && src_mi.lo <= addr;
-    const bool src_is_exec = have_src_mi && (src_mi.prot & PROT_EXEC);
+    SnapRegion src_sr{};
+    bool have_src_mi = false;
+    if (want_copy) {
+      if (const auto* regs = refresh_maps_snap()) {
+        auto it = std::upper_bound(regs->begin(), regs->end(), addr,
+                                   [](uint64_t a, const SnapRegion& r) { return a < r.hi; });
+        if (it != regs->end() && it->lo <= addr) {
+          src_sr = *it;
+          have_src_mi = true;
+        }
+      } else {
+        MapInfo src_mi{};
+        if (map_info(addr, &src_mi) && src_mi.lo <= addr) {
+          src_sr = {src_mi.lo, src_mi.hi, src_mi.offset, src_mi.prot, src_mi.shared, 0};
+          have_src_mi = true;
+        }
+      }
+    }
+    const bool src_is_exec = have_src_mi && (src_sr.prot & PROT_EXEC);
 
     // If making a large VM_COPY snapshot from a private mapping, also CoW-guard src so any
     // repeat VM_COPY on the same unmodified buffer hits zero-copy too.
     bool guarded = false;
-    int orig_prot = have_src_mi ? src_mi.prot : (PROT_READ | PROT_WRITE);
+    int orig_prot = have_src_mi ? src_sr.prot : (PROT_READ | PROT_WRITE);
     if (want_copy && len >= kCowMinSize && !src_is_exec &&
-        have_src_mi && addr + len <= src_mi.hi && !src_mi.shared && (src_mi.prot & PROT_READ)) {
+        have_src_mi && addr + len <= src_sr.hi && !src_sr.shared && (src_sr.prot & PROT_READ)) {
       guarded = begin_cow_guard(addr, len, orig_prot);
     }
 
