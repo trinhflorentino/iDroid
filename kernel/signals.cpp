@@ -1841,6 +1841,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       break;
     case SIGTRAP:
       if (probe_hit(uc)) return;
+      if (loader::restore_kept_code(uc->uc_mcontext.pc)) return;
       if (deliver_guest_fault(sig, si, uc)) return;
       crash_report(sig, si, uc, "breakpoint (brk)");
       break;
