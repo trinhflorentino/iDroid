@@ -1016,6 +1016,10 @@ void map_shared_cache(const char* guest_dir) {
         access(soft_stamp, R_OK) == 0) {
       isa_compat::set_soft_pacga(true);
     }
+    if (path::resolve("/System/Library/Caches/idroid/cache-rewrites.version", true, soft_stamp) == 0 &&
+        access(soft_stamp, R_OK) == 0) {
+      isa_compat::set_xor_pacga(true);
+    }
   }
   // corecrypto's FIPS self-test hashes its own __TEXT (tools/fwprep/cache.go: codeKeep).
   g_corecrypto = image_text(kCoreCrypto);

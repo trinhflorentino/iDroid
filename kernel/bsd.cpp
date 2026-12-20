@@ -1259,6 +1259,7 @@ Sys do_mmap(const uint64_t* a) {
     }
   }
   if (flags & d::MAP_FIXED_) vm::mark(addr, len, true);
+  if (anon && (flags & d::MAP_JIT_)) isa_compat::note_jit(addr, len);
   memobj::bump_maps_gen(addr, addr + len);
   ILOG(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", (unsigned long long)addr,
        (unsigned long long)len, prot, flags, fd, (unsigned long long)off);

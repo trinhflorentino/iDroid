@@ -3,7 +3,9 @@
 #include "isa_compat.h"
 
 #include <asm/sigcontext.h>
+#include <sched.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -16,9 +18,11 @@
 #include <cstring>
 #include <new>
 
+#include "jscvt_stub.h"
 #include "loader.h"
 #include "lock.h"
 #include "log.h"
+#include "memobj.h"
 #include "pacga.h"
 #include "plain_forms.h"
 #include "vm.h"
@@ -30,7 +34,58 @@ bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
 std::atomic<bool> g_cntpct{false};
 bool g_pacga_stubs = true;
 bool g_soft_pacga = false;
+bool g_xor_pacga = false;
 std::array<uint64_t, 2> g_generic_key;
+
+// MAP_JIT memory (JavaScriptCore's code): no file's, so no image's sections tell where its
+// instructions are. Each PAC instruction there gets its plain form at its first trap, and each
+// FJCVTZS a stub, written through an alias of the page of this process's own: the mapping keeps
+// the protection JavaScriptCore gave it. A thread that trapped at the word while another rewrote
+// it finds it in the ring of recent rewrites, and runs it again.
+struct JitRange { uint64_t lo, hi; };
+JitRange g_jit[16];
+std::atomic<int> g_njit{0};
+uint64_t g_host_page = 4096;
+
+bool in_jit(uint64_t pc) {
+  for (int i = 0, n = g_njit.load(std::memory_order_acquire); i < n; ++i)
+    if (pc >= g_jit[i].lo && pc < g_jit[i].hi) return true;
+  return false;
+}
+
+struct Rewritten { std::atomic<uint64_t> pc; std::atomic<uint32_t> word; };
+Rewritten g_rewritten[256];
+std::atomic<uint32_t> g_nrewritten{0};
+
+void note_rewritten(uint64_t pc, uint32_t word) {
+  Rewritten& r = g_rewritten[g_nrewritten.fetch_add(1, std::memory_order_relaxed) % 256];
+  r.pc.store(0, std::memory_order_relaxed);
+  r.word.store(word, std::memory_order_relaxed);
+  r.pc.store(pc, std::memory_order_release);
+}
+
+bool rewritten(uint64_t pc, uint32_t word) {
+  for (Rewritten& r : g_rewritten)
+    if (r.pc.load(std::memory_order_acquire) == pc && r.word.load(std::memory_order_relaxed) == word)
+      return true;
+  return false;
+}
+
+// Puts word at addr in shared memory in place of was, through an alias of its page; not where
+// the word is no longer was (JavaScriptCore wrote other code there meanwhile). False where the
+// memory is not shared (mremap gives a private mapping no second view) or cannot be written.
+bool write_shared_word(uint64_t addr, uint32_t was, uint32_t word) {
+  const uint64_t page = addr & ~(g_host_page - 1);
+  void* alias = mremap(reinterpret_cast<void*>(page), 0, g_host_page, MREMAP_MAYMOVE);
+  if (alias == MAP_FAILED) return false;
+  bool ok = mprotect(alias, g_host_page, PROT_READ | PROT_WRITE) == 0;
+  if (ok)
+    ok = __atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(static_cast<char*>(alias) + (addr - page)),
+                                     &was, word, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  munmap(alias, g_host_page);
+  if (ok) __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + 4));
+  return ok;
+}
 
 fpsimd_context* fp_context(mcontext_t& m) {
   auto* p = m.__reserved;
@@ -62,8 +117,12 @@ bool jscvt(mcontext_t& m, uint32_t insn) {
   if (exponent == 0x7ff) {
     exception = kInvalid;
   } else if (exponent < 1023) {
-    if (exponent || fraction)
-      exception = exponent == 0 && (fp->fpcr & (1u << 24)) ? kInputDenormal : kInexact;
+    if (exponent == 0 && fraction && (fp->fpcr & (1u << 24))) {  // FZ: a denormal is a zero
+      exception = kInputDenormal;
+      exact = !negative;
+    } else if (exponent || fraction) {
+      exception = kInexact;
+    }
   } else {
     const unsigned shift = exponent - 1023;
     const uint64_t significand = (1ull << 52) | fraction;
@@ -93,6 +152,7 @@ bool jscvt(mcontext_t& m, uint32_t insn) {
 // (kernel/pacga.cpp). Keep the key across guest forks so related processes compute the
 // same code; the stubs that replace a trapping PACGA read this same key (patch_pacga).
 uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
+  if (g_xor_pacga) return pointer ^ modifier;
   return pacga::code(g_generic_key.data(), pointer, modifier);
 }
 
@@ -238,6 +298,151 @@ bool ldapr(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
+// FJCVTZS in the shared cache (JavaScriptCore's and WebCore's ToInt32, which every bitwise
+// operation on a double in JavaScript runs) traps where the host has no JSCVT, at every run.
+// The first trap at one rewrites it: a branch to a stub of its own, which does the same in
+// plain instructions and returns after it. The stubs are in this process's memory in the
+// shared region's gaps, within a branch's reach of the code (as the fast-svc trampolines);
+// its children inherit them with the code.
+//
+// kJscvtRoutine: x0 = the double's bits -> w0 = FJCVTZS's result (x0's upper half zero),
+// NZCV = 0Z00 (Z: the conversion was exact), FPSR |= its exceptions (IOC, IXC, or IDC for a
+// denormal with FPCR.FZ, which is then +0 or -0), as jscvt() above; it uses x1-x3 and the stack not at all.
+//   ubfx x1, x0, #52, #11; cmp x1, #0x7ff; b.eq nan; subs x1, x1, #1023; b.lo small
+//   and x2, x0, #0xfffffffffffff; orr x2, x2, #1 << 52; cmp x1, #52; b.hs left
+//   mov x3, #52; sub x3, x3, x1; lsr x1, x2, x3; lsl x3, x1, x3; cmp x3, x2; cset w3, ne
+//   mov x2, #0x7fffffff; add x2, x2, x0, lsr #63; cmp x1, x2; b.hi invalid
+//   cmp x0, #0; cneg x1, x1, lt; mov w0, w1; cbnz w3, inexact
+//   mov x1, #0x40000000; msr nzcv, x1; ret
+// inexact: mov x1, #0x10
+// flag: mrs x2, fpsr; orr x2, x2, x1; msr fpsr, x2; msr nzcv, xzr; ret
+// left: sub x3, x1, #52; lsl x1, x2, x3; cmp x3, #32; csel x1, x1, xzr, lo
+// invalid: cmp x0, #0; cneg x1, x1, lt; mov w0, w1; mov x1, #1; b flag
+// nan: mov w0, #0; mov x1, #1; b flag
+// small: lsl x2, x0, #1; cbz x2, zero; mov x1, #0x10; lsr x2, x2, #53; cbnz x2, small1
+//   mrs x3, fpcr; tbz x3, #24, small1; mov x1, #0x80; tbnz x0, #63, small1
+//   mov w0, #0; mrs x2, fpsr; orr x2, x2, x1; msr fpsr, x2; mov x1, #0x40000000; msr nzcv, x1; ret
+// small1: mov w0, #0; b flag
+// zero: mov x1, x0; mov w0, #0; cbnz x1, negzero; mov x1, #0x40000000; msr nzcv, x1; ret
+// negzero: msr nzcv, xzr; ret
+constexpr uint32_t kJscvtRoutine[] = {
+    0xD374F801u, 0xF11FFC3Fu, 0x540004E0u, 0xF10FFC21u, 0x54000503u, 0x9240CC02u, 0xB24C0042u,
+    0xF100D03Fu, 0x54000302u, 0xD2800683u, 0xCB010063u, 0x9AC32441u, 0x9AC32023u, 0xEB02007Fu,
+    0x1A9F07E3u, 0xB2407BE2u, 0x8B40FC42u, 0xEB02003Fu, 0x54000248u, 0xF100001Fu, 0xDA81A421u,
+    0x2A0103E0u, 0x35000083u, 0xD2A80001u, 0xD51B4201u, 0xD65F03C0u, 0xD2800201u, 0xD53B4422u,
+    0xAA010042u, 0xD51B4422u, 0xD51B421Fu, 0xD65F03C0u, 0xD100D023u, 0x9AC32041u, 0xF100807Fu,
+    0x9A9F3021u, 0xF100001Fu, 0xDA81A421u, 0x2A0103E0u, 0xD2800021u, 0x17FFFFF3u, 0x52800000u,
+    0xD2800021u, 0x17FFFFF0u, 0xD37FF802u, 0xB4000222u, 0xD2800201u, 0xD375FC42u, 0xB5000182u,
+    0xD53B4403u, 0x36C00143u, 0xD2801001u, 0xB7F80100u, 0x52800000u, 0xD53B4422u, 0xAA010042u,
+    0xD51B4422u, 0xD2A80001u, 0xD51B4201u, 0xD65F03C0u, 0x52800000u, 0x17FFFFDEu, 0xAA0003E1u,
+    0x52800000u, 0xB5000081u, 0xD2A80001u, 0xD51B4201u, 0xD65F03C0u, 0xD51B421Fu, 0xD65F03C0u,
+};
+constexpr uint64_t kStubAreaLen = jscvt_detail::kStubAreaLen;
+constexpr uint64_t kStubLen = jscvt_detail::kStubLen;
+constexpr uint64_t kStubFirst = jscvt_detail::kStubFirst;
+static_assert(sizeof kJscvtRoutine <= kStubFirst);
+constexpr uint64_t kBranchReach = jscvt_detail::kBranchReach;
+
+struct StubArea { uint64_t lo, next; };
+StubArea g_stub_areas[64];
+std::atomic<int> g_nstub_areas{0};
+std::atomic<int> g_stub_lock{0};
+jscvt_detail::StubSiteCache g_jscvt_sites;
+jscvt_detail::FailedRegions g_failed_stub_regions;
+
+using jscvt_detail::distance;
+using jscvt_detail::encode_branch;
+
+// The cache was mapped again (exec): the stubs and JIT memory went with the old mappings.
+void forget_stubs() {
+  g_nstub_areas.store(0, std::memory_order_release);
+  g_jscvt_sites.clear();
+  g_failed_stub_regions.clear();
+  g_njit.store(0, std::memory_order_release);
+}
+
+// A branch at pc to one of the stubs: another thread rewrote the FJCVTZS that trapped here.
+bool branches_to_stub(uint64_t pc, uint32_t insn) {
+  if ((insn & 0xFC000000u) != 0x14000000u) return false;
+  const uint64_t to = pc + (static_cast<int64_t>(static_cast<int32_t>(insn << 6)) >> 4);
+  for (int i = 0, n = g_nstub_areas.load(std::memory_order_acquire); i < n; ++i)
+    if (to >= g_stub_areas[i].lo + kStubFirst && to < g_stub_areas[i].lo + kStubAreaLen) return true;
+  return false;
+}
+
+// After the FJCVTZS at pc (in the shared cache or MAP_JIT) was emulated: puts a branch to a
+// stub in its place. MAP_JIT writes go through a shared alias so JSC's writable alias stays
+// coherent. Where there is no room, it stays and traps.
+void rewrite_jscvt(uint64_t pc, uint32_t insn) {
+  const auto& cache = loader::g_cache;
+  const bool in_cache = cache.base && pc >= cache.base && pc - cache.base < cache.size;
+  const bool jit = !in_cache && in_jit(pc);
+  if (!in_cache && !jit) return;
+  while (g_stub_lock.exchange(1, std::memory_order_acquire)) sched_yield();
+  struct Unlock { ~Unlock() { g_stub_lock.store(0, std::memory_order_release); } } unlock;
+  if (*reinterpret_cast<const uint32_t*>(pc) != insn) return;
+  if (const uint64_t reused = g_jscvt_sites.find(pc, insn)) {
+    uint32_t branch;
+    if (encode_branch(pc, reused, 0x14000000u, &branch)) {
+      if (jit) {
+        if (write_shared_word(pc, insn, branch)) note_rewritten(pc, branch);
+      } else {
+        vm::write_code(pc, &branch, 4);
+      }
+      return;
+    }
+  }
+  StubArea* area = nullptr;
+  int n = g_nstub_areas.load(std::memory_order_relaxed);
+  for (int i = 0; i < n && !area; ++i) {
+    StubArea& a = g_stub_areas[i];
+    if (a.next + kStubLen <= a.lo + kStubAreaLen && distance(a.next, pc) < kBranchReach)
+      area = &a;
+  }
+  if (!area) {
+    if (n >= 64 || g_failed_stub_regions.contains(pc)) return;
+    const uint64_t lo = vm::allocate_near(pc, pc + 4, kStubAreaLen);
+    if (!lo || distance(lo, pc) >= kBranchReach) {
+      if (lo) vm::release(lo, kStubAreaLen);
+      g_failed_stub_regions.record(pc);
+      logf("ikernel: no room for FJCVTZS stubs near %#llx: it stays emulated", (unsigned long long)pc);
+      return;
+    }
+    void* mem = mmap(reinterpret_cast<void*>(lo), kStubAreaLen, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (mem == MAP_FAILED) {
+      vm::release(lo, kStubAreaLen);
+      g_failed_stub_regions.record(pc);
+      logf("ikernel: no room for FJCVTZS stubs near %#llx: it stays emulated", (unsigned long long)pc);
+      return;
+    }
+    memcpy(mem, kJscvtRoutine, sizeof kJscvtRoutine);
+    __builtin___clear_cache(static_cast<char*>(mem), static_cast<char*>(mem) + sizeof kJscvtRoutine);
+    if (mprotect(mem, kStubAreaLen, PROT_READ | PROT_EXEC) != 0) {
+      vm::release(lo, kStubAreaLen);
+      g_failed_stub_regions.record(pc);
+      return;
+    }
+    memobj::bump_maps_gen();
+    g_stub_areas[n] = {lo, lo + kStubFirst};
+    area = &g_stub_areas[n];
+    g_nstub_areas.store(n + 1, std::memory_order_release);
+  }
+  uint32_t words[16], branch;
+  const uint64_t stub = area->next;
+  const int k = jscvt_detail::encode_stub(stub, area->lo, pc, insn, words);
+  if (!k || !encode_branch(pc, stub, 0x14000000u, &branch)) return;
+  // The stub first, then the branch to it.
+  if (!vm::write_code(stub, words, 4 * k)) return;
+  area->next += kStubLen;
+  g_jscvt_sites.put(pc, insn, stub);
+  if (jit) {
+    if (write_shared_word(pc, insn, branch)) note_rewritten(pc, branch);
+  } else {
+    vm::write_code(pc, &branch, 4);
+  }
+}
+
 // FEAT_SHA3 (EOR3, BCAX, RAX1, XAR): Apple Silicon arm64e binaries (such as macOS
 // Installer Progress and SecurityAgent) emit these without a runtime capability check,
 // trapping with SIGILL on ARMv8.2-A CPUs like Cortex-A76/A55.
@@ -282,9 +487,11 @@ bool emulates_generic_pac() { return g_generic_pac; }
 const uint64_t* generic_key() { return g_generic_key.data(); }
 void set_pacga_stubs(bool on) { g_pacga_stubs = on; }
 void set_soft_pacga(bool on) { g_soft_pacga = on; }
-bool pacga_stubs() { return (g_generic_pac || g_soft_pacga) && g_pacga_stubs; }
+void set_xor_pacga(bool on) { g_xor_pacga = on && g_generic_pac; }
+bool pacga_stubs() { return (g_generic_pac || g_soft_pacga) && g_pacga_stubs && !g_xor_pacga; }
 
 void init() {
+  if (const unsigned long page = getauxval(AT_PAGESZ)) g_host_page = page;
   const unsigned long hwcap = getauxval(AT_HWCAP);
   g_jscvt = !(hwcap & HWCAP_JSCVT);
   g_address_pac = !(hwcap & HWCAP_PACA);
@@ -316,6 +523,20 @@ static uint64_t host_frequency() {
   return f;
 }
 
+void note_jit(uint64_t addr, uint64_t len) {
+  if (!g_address_pac && !g_rcpc && !g_jscvt) return;
+  const int n = g_njit.load(std::memory_order_relaxed);
+  for (int i = 0; i < n; ++i)
+    if (addr < g_jit[i].hi && addr + len > g_jit[i].lo) {  // a range again: the larger
+      if (addr < g_jit[i].lo) g_jit[i].lo = addr;
+      if (addr + len > g_jit[i].hi) g_jit[i].hi = addr + len;
+      return;
+    }
+  if (n == 16) return;
+  g_jit[n] = {addr, addr + len};
+  g_njit.store(n + 1, std::memory_order_release);
+}
+
 void note_image(uint64_t header, uint64_t len) {
   Hold hold(g_ranges_lock);
   g_ranges.forget(header, header + len);
@@ -332,17 +553,19 @@ void forget(uint64_t addr, uint64_t len) {
   g_ranges.forget(addr, addr + len);
 }
 
-void reset_after_fork() { new (&g_ranges_lock) Lock(); }  // (the lock may be another thread's, not here)
+void reset_after_fork() {  // (the locks may be another thread's, not here)
+  new (&g_ranges_lock) Lock();
+  g_stub_lock.store(0, std::memory_order_release);
+}
 
 void forget_all() {
   reset_after_fork();
   g_ranges.count = 0;
+  forget_stubs();
 }
 
-bool emulate(ucontext_t* uc) {
+static bool emulate_insn(ucontext_t* uc, uint32_t insn) {
   auto& m = uc->uc_mcontext;
-  uint32_t insn;
-  memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
   // Before the feature flags: a host that has all of JSCVT, PAuth and RCpc still traps these.
   const uint32_t op = insn & 0xffffffe0u;
   if (op == 0xd53be020u) {  // mrs xN, CNTPCT_EL0
@@ -369,8 +592,13 @@ bool emulate(ucontext_t* uc) {
   if (pacga_stubs() && loader::is_pacga_branch(m.pc, insn)) return true;
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
-  if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
-    return jscvt(m, insn);
+  if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u) {
+    const uint64_t pc = m.pc;
+    if (!jscvt(m, insn)) return false;
+    rewrite_jscvt(pc, insn);
+    return true;
+  }
+  if (g_jscvt && branches_to_stub(m.pc, insn)) return true;  // run it again: the stub's turn
   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
     return sha3(m, insn);
   if (g_generic_pac && pacga::is_pacga(insn)) {
@@ -387,6 +615,17 @@ bool emulate(ucontext_t* uc) {
     return ldapr(m, insn);
   if (g_address_pac && address_pac(m, insn)) return true;
   return rewritten_meanwhile(m.pc);
+}
+
+bool emulate(ucontext_t* uc) {
+  const uint64_t pc = uc->uc_mcontext.pc;
+  uint32_t insn;
+  memcpy(&insn, reinterpret_cast<void*>(pc), sizeof insn);
+  if (!emulate_insn(uc, insn)) return rewritten(pc, insn);  // another thread's rewrite: run it
+  if (in_jit(pc))
+    if (const uint32_t p = plain_forms::plain_form(insn, lacks()); p && write_shared_word(pc, insn, p))
+      note_rewritten(pc, p);
+  return true;
 }
 
 }  // namespace idroid::isa_compat

@@ -16,8 +16,14 @@ bool emulates_generic_pac();
 const uint64_t* generic_key();
 void set_pacga_stubs(bool on);
 void set_soft_pacga(bool on);
+// A cache whose PACGA an older fwprep made EOR: software PACGA is the same here, so that code
+// outside the cache agrees with it.
+void set_xor_pacga(bool on);
 bool pacga_stubs();
 bool emulate(ucontext_t* uc);
+
+// MAP_JIT memory at [addr, addr + len): its PAC, LDAPR and FJCVTZS are rewritten as they trap.
+void note_jit(uint64_t addr, uint64_t len);
 
 // Code outside the shared cache: an image whose header was mapped at `header` with the `len` bytes
 // of its file after it, executable and private to this process. Its pages lose the instructions

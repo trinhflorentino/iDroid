@@ -109,6 +109,10 @@ uint64_t allocate(uint64_t len, uint64_t hint = kAllocHint, uint64_t align = kPa
 // Returns a range to PROT_NONE reservation and marks it free.
 void release(uint64_t addr, uint64_t len);
 
+// Finds a free, page-aligned range of len bytes in [kSharedRegionBase, kNestingStart) within
+// max_span of every address in [lo, hi), marks it used and returns it; 0 if none.
+uint64_t allocate_near(uint64_t lo, uint64_t hi, uint64_t len, uint64_t max_span = 0x07800000ull);
+
 // mach_vm_allocate / mach_vm_map of anonymous memory. *addr in/out; flags are VM_FLAGS_*
 // (ANYWHERE 0x1, OVERWRITE 0x4000); mask is the alignment mask. Returns a kern_return_t.
 int map_anon(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, int prot);
