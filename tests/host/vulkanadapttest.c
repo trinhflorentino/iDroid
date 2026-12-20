@@ -228,9 +228,13 @@ static VkResult VKAPI_CALL ok_end(VkCommandBuffer cb_) {
 }
 
 static void VKAPI_CALL dummy_next_fn(void) {}
+static void VKAPI_CALL stub_pd_features(VkPhysicalDevice pd, VkPhysicalDeviceFeatures* f) {
+    (void)pd;
+    memset(f, 0, sizeof *f);
+}
 static PFN_vkVoidFunction VKAPI_CALL stub_gipa(VkInstance inst, const char* name) {
     (void)inst;
-    (void)name;
+    if (!strcmp(name, "vkGetPhysicalDeviceFeatures")) return (PFN_vkVoidFunction)stub_pd_features;
     return dummy_next_fn;
 }
 
@@ -273,6 +277,28 @@ static VkResult VKAPI_CALL stub_enum_dev_exts(VkPhysicalDevice pd, const char* l
     (void)layer;
     (void)exts;
     *n = 0;
+    return VK_SUCCESS;
+}
+
+// Mali-G68 r38p1's driver: ARM's name of the raster order extension, no shaderInt64.
+static VkResult VKAPI_CALL g68_enum_dev_exts(VkPhysicalDevice pd, const char* layer, uint32_t* n,
+                                             VkExtensionProperties* exts) {
+    (void)pd;
+    (void)layer;
+    if (exts) strcpy(exts[0].extensionName, RASTER_ORDER_ARM);
+    *n = 1;
+    return VK_SUCCESS;
+}
+static VkResult VKAPI_CALL g68_create_device(VkPhysicalDevice pd, const VkDeviceCreateInfo* info,
+                                             const VkAllocationCallbacks* alloc, VkDevice* out) {
+    (void)pd;
+    (void)alloc;
+    const VkPhysicalDeviceFeatures2* f = info->pNext;
+    assert(!f->features.shaderInt64 && f->features.shaderInt16);
+    assert(info->enabledExtensionCount == 2);
+    assert(!strcmp(info->ppEnabledExtensionNames[0], "VK_KHR_swapchain"));
+    assert(!strcmp(info->ppEnabledExtensionNames[1], RASTER_ORDER_ARM));
+    *out = (VkDevice)(uintptr_t)0x4003;
     return VK_SUCCESS;
 }
 
@@ -358,6 +384,12 @@ int main(void) {
     VkPhysicalDeviceProperties other_vendor = ok_mali;
     other_vendor.vendorID = 0x5143;
     assert(verified_arm_int64_driver(&other_vendor) == 0);
+    VkPhysicalDeviceProperties g68 = ok_mali;
+    strcpy(g68.deviceName, "Mali-G68");
+    assert(verified_mali_g68_driver(&g68) == 0); // r38p0
+    g68.driverVersion = 0x9801000;
+    assert(verified_mali_g68_driver(&g68) == 1);
+    assert(verified_mali_g68_driver(&ok_mali) == 0);
     puts("Vulkan adapter: verified ARM int64 driver filter passed");
 
     VkPhysicalDeviceProperties ok_maleoon = {.vendorID = 0x19e5, .driverVersion = 0xfc9172c4u};
@@ -697,6 +729,36 @@ int main(void) {
         map_take(&devices, H(other_dev.handle));
         map_take(&instances, H(maleoon_in->handle));
         free(maleoon_in);
+
+        // Mali-G68 r38p1 (Vulkan 1.3): the raster order extension is listed under its EXT name
+        // too and enabled under ARM's, and shaderInt64 is not asked of the driver.
+        stub_pd_vendor = 0x13B5;
+        stub_pd_driver = 0x9801000;
+        stub_pd_name = "Mali-G68";
+        Instance g68_in = {.gipa = stub_gipa,
+                           .GetPhysicalDeviceProperties = stub_pd_props,
+                           .EnumerateDeviceExtensionProperties = g68_enum_dev_exts,
+                           .CreateDevice = g68_create_device};
+        VkPhysicalDevice g68_pd = (VkPhysicalDevice)(uintptr_t)0x5001;
+        Physical* g68_phys = learn_physical(&g68_in, g68_pd);
+        assert(!g68_phys->adapted && g68_phys->int64 && g68_phys->raster_order_arm);
+        VkExtensionProperties listed[2];
+        uint32_t nlisted = 2;
+        assert(EnumerateDeviceExtensionProperties(g68_pd, NULL, &nlisted, listed) == VK_SUCCESS);
+        assert(nlisted == 2 && !strcmp(listed[1].extensionName, RASTER_ORDER_EXT));
+        VkPhysicalDeviceFeatures2 want = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        want.features.shaderInt64 = want.features.shaderInt16 = VK_TRUE;
+        const char* want_exts[] = {"VK_KHR_swapchain", RASTER_ORDER_EXT};
+        VkDeviceCreateInfo g68_info = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &want};
+        g68_info.enabledExtensionCount = 2;
+        g68_info.ppEnabledExtensionNames = want_exts;
+        VkDevice g68_dev;
+        assert(CreateDevice(g68_pd, &g68_info, NULL, &g68_dev) == VK_SUCCESS);
+        assert(want.features.shaderInt64 && want_exts[1] == RASTER_ORDER_EXT);
+        free(map_take(&devices, H(g68_dev)));
+        map_take(&physicals, H(g68_pd));
+        free(g68_phys->exts);
+        free(g68_phys);
         stub_pd_vendor = 0;
         stub_pd_driver = 0;
         stub_pd_name = NULL;

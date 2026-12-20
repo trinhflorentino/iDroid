@@ -189,6 +189,11 @@ still checks features such as buffer device addresses, timeline semaphores
 and descriptor indexing, and the small floor still needs 512 invocations per
 compute workgroup. A version number alone cannot establish compatibility.
 
+A Vulkan 1.3 driver passes through it unchanged, except for drivers verified by name and
+version: Maleoon 920, and Mali-G68 r38p1 (Galaxy M35), which runs 64-bit integers without
+reporting `shaderInt64` and lists ordered attachment access only under ARM's name. With both
+reported, that driver passes the small floor and composes on the GPU.
+
 ## The development boot
 
 ```sh

@@ -27,8 +27,9 @@
 // - shaderInt64 on ARM's driver: Mali-G78's r38p0 does not report it, yet compiles and runs
 //   64-bit integer arithmetic, through 64-bit buffer device addresses too (a compute test of
 //   multiplication, division, remainder, shifts and comparisons on the Exynos 2100 returns what the
-//   CPU computes), and the Pixel 6's r54p3 for the same GPU reports it. It is reported present,
-//   and not asked of the driver at device creation.
+//   CPU computes), and the Pixel 6's r54p3 for the same GPU reports it. Mali-G68's r38p1 (Galaxy
+//   M35, Exynos 1380), a Vulkan 1.3 driver this otherwise leaves alone, is the same under that
+//   test. It is reported present, and not asked of the driver at device creation.
 //
 // - VK_EXT_rasterization_order_attachment_access, listed where the driver lists the ARM
 //   extension it was promoted from (the same structures, flags and values) and enabled by that
@@ -237,6 +238,7 @@ typedef struct Physical {
     uint32_t api;  // the driver's own
     int adapted;
     int int64;                 // shaderInt64 reported for the driver, which does not report it
+    int raster_order_arm;      // 1.3 driver: the ARM raster order extension also listed as the EXT
     int strip_dyn_index_caps;  // strip OpCapability *ArrayDynamicIndexing (28..31) in SPIR-V
     int np_interp_offset;      // lower InterpolateAtOffset of NoPerspective inputs in SPIR-V
     // The device extensions the driver lists.
@@ -2194,6 +2196,9 @@ static void VKAPI_CALL GetDeviceQueue2(VkDevice dev, const VkDeviceQueueInfo2* i
 
 // ---- the physical device: what 1.3 reports ----
 
+static const char RASTER_ORDER_EXT[] = "VK_EXT_rasterization_order_attachment_access";
+static const char RASTER_ORDER_ARM[] = "VK_ARM_rasterization_order_attachment_access";
+
 static int adapted(VkPhysicalDevice pd, Physical** out) {
     Physical* p = map_get(&physicals, H(pd));
     if (out) *out = p;
@@ -2207,6 +2212,13 @@ static int adapted(VkPhysicalDevice pd, Physical** out) {
 static int verified_arm_int64_driver(const VkPhysicalDeviceProperties* props) {
     return props->vendorID == 0x13B5 /* ARM */ && strcmp(props->deviceName, "Mali-G78") == 0 &&
            props->driverVersion == (38u << 22); /* r38p0 = 159383552 */
+}
+
+// Mali-G68 r38p1 (Exynos 1380, Vulkan 1.3.219) does too: 1048576 results of a compute test of
+// arithmetic, shifts, comparisons and addresses, run without the feature enabled, match the CPU's.
+static int verified_mali_g68_driver(const VkPhysicalDeviceProperties* props) {
+    return props->vendorID == 0x13B5 /* ARM */ && strcmp(props->deviceName, "Mali-G68") == 0 &&
+           props->driverVersion == ((38u << 22) | (1u << 12)); /* r38p1 = 0x9801000 */
 }
 
 // Maleoon 920 driver 0xfc9172c4 (Huawei Kirin T92, Vulkan 1.3.275) executes 64-bit integer
@@ -2240,7 +2252,8 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
     p->adapted = enabled() && adaptable_api(p->api);
     if (p->adapted) __atomic_store_n(&in->has_adapted, 1, __ATOMIC_RELEASE);
     const int maleoon = enabled() && verified_maleoon_driver(&props);
-    if ((p->adapted && verified_arm_int64_driver(&props)) || maleoon) {
+    const int g68 = enabled() && !p->adapted && verified_mali_g68_driver(&props);
+    if ((p->adapted && verified_arm_int64_driver(&props)) || maleoon || g68) {
         VkPhysicalDeviceFeatures f;
         PFN_vkGetPhysicalDeviceFeatures get =
             (PFN_vkGetPhysicalDeviceFeatures)in->gipa(in->handle, "vkGetPhysicalDeviceFeatures");
@@ -2250,6 +2263,7 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
             say("shaderInt64 reported: verified %s driver 0x%x runs 64-bit integers it does not report",
                 props.deviceName, props.driverVersion);
     }
+    p->raster_order_arm = g68 && !has_ext(p, RASTER_ORDER_EXT) && has_ext(p, RASTER_ORDER_ARM);
     if (maleoon) {
         p->strip_dyn_index_caps = 1;
         p->np_interp_offset = 1;
@@ -2612,15 +2626,13 @@ static void VKAPI_CALL GetPhysicalDeviceFormatProperties2(VkPhysicalDevice pd, V
 
 // ---- device extensions ----
 
-static const char RASTER_ORDER_EXT[] = "VK_EXT_rasterization_order_attachment_access";
-static const char RASTER_ORDER_ARM[] = "VK_ARM_rasterization_order_attachment_access";
-
 static VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* layer,
                                                               uint32_t* n,
                                                               VkExtensionProperties* out) {
     Physical* p;
     int a = adapted(pd, &p);
-    if (!a || layer || !has_ext(p, RASTER_ORDER_ARM) || has_ext(p, RASTER_ORDER_EXT))
+    if (!(a || p->raster_order_arm) || layer || !has_ext(p, RASTER_ORDER_ARM) ||
+        has_ext(p, RASTER_ORDER_EXT))
         return p->instance->EnumerateDeviceExtensionProperties(pd, layer, n, out);
     uint32_t total = p->next + 1;
     if (!out) {
@@ -2780,9 +2792,24 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreat
                 }
             }
         }
+        const char** names = NULL;
+        int ordered = 0;
+        if (p->raster_order_arm) {
+            names = calloc(c.enabledExtensionCount + 1, sizeof *names);
+            for (uint32_t i = 0; i < c.enabledExtensionCount; i++) {
+                const char* name = c.ppEnabledExtensionNames[i];
+                const int ext = !strcmp(name, RASTER_ORDER_EXT);
+                names[i] = ext ? RASTER_ORDER_ARM : name;
+                ordered |= ext;
+            }
+            c.ppEnabledExtensionNames = names;
+        }
         VkResult r = in->CreateDevice(pd, &c, alloc, out);
+        free(names);
         if (f2_orig && f2_prev) f2_prev->pNext = f2_orig;
         if (r == VK_SUCCESS) {
+            // Gpu.java reads this line: the compositor may draw with the GPU.
+            if (ordered) say("device made: ordered attachment access bridged");
             Device* d = calloc(1, sizeof *d);
             d->handle = *out;
             d->physical = p;
